@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "radius": 1.0,
+  "include_descendants": false,
+  "rules": [
+    {
+      "pattern": "*02*",
+      "normal": "X",
+      "move": "Y",
+      "distance": 0.0
+    },
+    {
+      "pattern": "*03*",
+      "normal": "X",
+      "move": "Y",
+      "distance": 0.0
+    },
+    {
+      "pattern": "M_*",
+      "normal": "Y",
+      "move": "Y",
+      "distance": 0.0
+    },
+    {
+      "pattern": "Finger*",
+      "normal": "Z",
+      "move": "Z",
+      "distance": 1.0
+    }
+  ]
+}
