@@ -1,3 +1,15 @@
+# 설명: mca-maya-mcp 가상환경 재설치와 Windows Codex MCP 설정 갱신 도구입니다.
+# 사용: Maya의 MCA Editor를 열고 해당 MCP 사용을 중지한 뒤 .\repair_mca_mcp.ps1 실행.
+# 또는 같은 폴더의 reinstall_mca_mcp.cmd를 더블클릭합니다.
+# 준비: 사용자 Documents\mca-maya-mcp 소스와 pyproject.toml, Python 3.10 이상, 설치 네트워크.
+# 기존 환경의 기본 Python 또는 py -3로 새 .venv를 만들고 로컬 소스를 editable 설치합니다.
+# 기존 .venv는 날짜가 붙은 백업으로 보존합니다. 설치 단계 실패 시 기존 환경을 복원합니다.
+# 이후 MCP 검증 단계의 실패에는 환경 자동 복원이 적용되지 않습니다. 백업을 확인하세요.
+# MCP 연결과 도구 목록을 검사합니다. MCA API 오류 결과는 경고만 표시하고 계속할 수 있습니다.
+# 검증 후 사용자 .codex\config.toml의 mcp_servers.mca-maya 항목을 갱신합니다.
+# 기존 설정은 날짜가 붙은 백업을 남깁니다. 완료 후 Windows Codex를 완전히 재시작하세요.
+# WSL 설정은 별도입니다. 가상환경과 설정 파일을 변경하므로 단순 연결 재시도와 구분하세요.
+
 $ErrorActionPreference = 'Stop'
 $repo = Join-Path $env:USERPROFILE 'Documents\mca-maya-mcp'
 $venv = Join-Path $repo '.venv'

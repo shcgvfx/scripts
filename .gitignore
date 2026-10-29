@@ -1,2 +1,4 @@
+# 외부 Python 패키지를 Git 업로드에서 제외합니다.
 site-packages/
+# 사용자 요청으로 제외하는 파일입니다.
 Python_5.py
