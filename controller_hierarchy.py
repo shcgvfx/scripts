@@ -1,3 +1,11 @@
+# 설명: 조인트의 직접 부모 관계를 기존 컨트롤러 계층에 반영합니다.
+# 사용: Maya 2024에서 루트 조인트 선택 후 전체 실행. 선택과 하위 조인트가 대상입니다.
+# 준비: 이름이 대응하는 placement > offset > ctrl 구조. 자식 placement를 부모 ctrl 아래로 옮깁니다.
+# 월드 포즈를 유지하며 컨트롤러·제약은 생성하지 않습니다. 누락된 그룹은 건너뜁니다.
+# 미리보기: import 후 apply_controller_hierarchy(dry_run=True). 전체 실행은 즉시 적용합니다.
+# 직접 부모가 조인트가 아니면 처리하지 않습니다. 잠금·참조·잘못된 구조 등은 오류로 중단합니다.
+# Undo가 필요합니다. 적용 중 오류는 해당 작업을 복원하며 성공 시 Ctrl+Z로 취소합니다.
+
 """Run in MCA's Python editor. Select root joints, then run this file.
 
 Existing Python_1.py convention: name_jnt -> name_ctrl / name_offset /

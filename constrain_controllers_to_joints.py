@@ -1,3 +1,11 @@
+# 설명: 기존 컨트롤러로 조인트를 구동합니다. Maya 2024에서 루트 조인트 선택 후 전체 실행합니다.
+# arm_jnt -> arm_ctrl 규칙으로 선택과 하위 조인트를 처리합니다. 컨트롤러를 먼저 생성하세요.
+# 실제 루트는 이동·회전, 나머지는 회전만 제약합니다. 기본값은 현재 포즈 차이를 유지합니다.
+# 미리보기: import 후 constrain_controllers_to_joints(dry_run=True). 전체 실행은 즉시 적용합니다.
+# include_descendants=False는 선택만 처리합니다. 잠금·기존 입력 연결은 건너뜁니다.
+# 반환값 created/pairs/skipped로 결과 확인. Undo 활성화가 필요하며 Ctrl+Z로 일괄 취소합니다.
+# 오류 전 생성한 제약은 자동 취소하지 않습니다.
+
 """MCA/Maya Python: select root joints and run this file.
 
 Root joints use parentConstraint; all other joints use orientConstraint.
