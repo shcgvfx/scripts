@@ -2,7 +2,7 @@
 """Maya 2024: execute this Python file to open the joint aim dialog.
 
 Select the joints to orient (not the whole hierarchy unless desired).
-+X aims at the unique selected child, or the average of immediate children
+The selected Aim axis aims at the unique selected child, or the average of immediate children
 when ambiguous. Local +Z/-Z uses Object Up at the last
 joint's original position. Collinear cases use its original world Z axis
 (Y if necessary) to construct an Object Up point. Leaves are skipped.
@@ -122,12 +122,22 @@ def _check_transform(node):
         current = parents[0] if parents else None
 
 
-def aim_selected_joints(z_sign=1, twist_degrees=0.0):
+AXES = {"+X": (1,0,0), "-X": (-1,0,0), "+Y": (0,1,0),
+        "-Y": (0,-1,0), "+Z": (0,0,1), "-Z": (0,0,-1)}
+
+
+def aim_selected_joints(z_sign=1, twist_degrees=0.0, aim_axis="+X", up_axis=None,
+                        joints=None, up_mode="chain_end"):
     """Aim selected joints while preserving child world transforms.
 
     Aim and Up references retain the original chain-based calculation.
     A runtime error rolls back the whole run.
     """
+    up_axis = up_axis or ("+Z" if z_sign == 1 else "-Z")
+    if aim_axis not in AXES or up_axis not in AXES or aim_axis[-1] == up_axis[-1]:
+        raise ValueError("Aim and Up must be different signed axes")
+    if up_mode not in ("chain_end", "child_axis"):
+        raise ValueError("Unknown Object Up mode")
     if z_sign not in (-1, 1):
         raise ValueError("Z sign must be +1 or -1")
     if not math.isfinite(twist_degrees) or not -180.0 <= twist_degrees <= 180.0:
@@ -138,15 +148,17 @@ def aim_selected_joints(z_sign=1, twist_degrees=0.0):
     try:
         if context:
             cmds.manipMoveContext(context, edit=True, preserveChildPosition=True)
-        return _aim_selected_joints(z_sign, twist_degrees)
+        return _aim_selected_joints(z_sign, twist_degrees, aim_axis, up_axis, joints, up_mode)
     finally:
         if context:
             cmds.manipMoveContext(context, edit=True, preserveChildPosition=False)
 
 
-def _aim_selected_joints(z_sign, twist_degrees=0.0):
+def _aim_selected_joints(z_sign, twist_degrees=0.0, aim_axis="+X", up_axis=None, joints=None, up_mode="chain_end"):
     selection = cmds.ls(selection=True, long=True) or []
-    selected = cmds.ls(selection=True, long=True, type="joint") or []
+    up_axis = up_axis or ("+Z" if z_sign == 1 else "-Z")
+    selected = (cmds.ls(joints, long=True, type="joint") if joints is not None
+                else cmds.ls(selection=True, long=True, type="joint")) or []
     if not selected:
         raise RuntimeError("Select joints first")
     if not cmds.undoInfo(query=True, state=True):
@@ -165,7 +177,24 @@ def _aim_selected_joints(z_sign, twist_degrees=0.0):
         if (target - origin).length() < TOLERANCE:
             report.append("SKIP undefined aim (target overlaps joint): " + node)
             continue
-        up, method = _up_position(origin, target, end)
+        if up_mode == "child_axis":
+            children = _joint_children(node)
+            chosen = [c for c in children if c in selected]
+            if len(children) != 1 and len(chosen) != 1:
+                raise RuntimeError("Select one direct child at branch: " + node)
+            child = chosen[0] if chosen else children[0]
+            matrix = _matrix(child)
+            index = "XYZ".index(up_axis[-1]) * 4
+            vector = om.MVector(*matrix[index:index+3]).normal()
+            if up_axis.startswith("-"):
+                vector *= -1
+            direction = (target-origin).normal()
+            if (direction ^ vector).length() < 1e-4:
+                raise RuntimeError("Child Up axis is parallel to Aim: " + node)
+            up = list(origin + vector * (target-origin).length())
+            method = "child local axis offset Object Up: " + child
+        else:
+            up, method = _up_position(origin, target, end)
         # Rotate the reference Up about the fixed parent-to-child aim axis.
         # Rodrigues' formula uses a right-handed positive angle about +X.
         axis = (target - origin).normal()
@@ -213,8 +242,8 @@ def _aim_selected_joints(z_sign, twist_degrees=0.0):
             cmds.xform(target_proxy, worldSpace=True, translation=target)
             cmds.xform(up_proxy, worldSpace=True, translation=up)
             constraint = cmds.aimConstraint(
-                target_proxy, node, aimVector=(1, 0, 0),
-                upVector=(0, 0, z_sign), worldUpType="object",
+                target_proxy, node, aimVector=AXES[aim_axis],
+                upVector=AXES[up_axis], worldUpType="object",
                 worldUpObject=up_proxy, maintainOffset=False)[0]
             # Force evaluation and bake before removing its driving connection.
             rotation = cmds.getAttr(node + ".rotate")[0]
@@ -231,13 +260,16 @@ def _aim_selected_joints(z_sign, twist_degrees=0.0):
                 if any(abs(a - b) > TOLERANCE for a, b in zip(now, matrix)):
                     raise RuntimeError("Child world transform preservation failed: " + child)
             matrix = _matrix(node)
-            x = om.MVector(*matrix[:3]).normal()
+            index = "XYZ".index(aim_axis[-1])*4
+            x = om.MVector(*matrix[index:index+3]).normal()
+            if aim_axis.startswith("-"):
+                x *= -1
             direction = (om.MVector(*target) - _position(node)).normal()
             if x * direction < 1.0 - TOLERANCE:
                 raise RuntimeError("X alignment verification failed: " + node)
             if any(abs(v) > TOLERANCE for v in cmds.getAttr(node + ".rotate")[0]):
                 raise RuntimeError("Freeze verification failed: " + node)
-            report.append("AIM +X / Z {:+d}: {} [{}]".format(z_sign, node, method))
+            report.append("AIM {} / UP {}: {} [{}]".format(aim_axis, up_axis, node, method))
 
         for uid, original in before.items():
             now = _matrix(_path(uid))
@@ -261,59 +293,59 @@ def _aim_selected_joints(z_sign, twist_degrees=0.0):
 def show_dialog():
     if cmds.window(WINDOW, exists=True):
         cmds.deleteUI(WINDOW)
-    window = cmds.window(WINDOW, title="Joint Aim - Axes Only / Preserve Skeleton", widthHeight=(560, 330))
+    window = cmds.window(WINDOW, title="Joint Aim v2 - Axis Selection", widthHeight=(650, 540), sizeable=True)
     cmds.columnLayout(adjustableColumn=True, rowSpacing=8)
-    cmds.text(label="선택 joint만 처리 | 선택 자식 1개 방향, 모호하면 전체 자식 평균", align="left")
-    cmds.text(label="Up: 끝 joint 또는 첫 분기. 일직선이면 기준 joint 축 사용.", align="left")
-    mode = cmds.radioButtonGrp(numberOfRadioButtons=2, label="입력 방식",
-                               labelArray2=("각도 (°)", "정규화 (-1~1)"), select=1)
-    degrees = cmds.floatSliderGrp(
-        label="Z Twist (degrees)", field=True, minValue=-180.0, maxValue=180.0,
-        fieldMinValue=-180.0, fieldMaxValue=180.0, value=0.0, precision=2, step=1.0)
-    normalized = cmds.floatSliderGrp(
-        label="Z Twist (-1 to 1)", field=True, minValue=-1.0, maxValue=1.0,
-        fieldMinValue=-1.0, fieldMaxValue=1.0, value=0.0, precision=3, step=0.01,
-        visible=False)
-    angle_label = cmds.text(label="0.00° = 0.000 | 0: 기존 +Z, ±180°: 기존 -Z", align="left")
+    cmds.text(label="Joint Aim v2 | Aim / Up Axis Selection", align="left")
+    # Script Editor / shelf exec() does not necessarily define __file__.
+    source = globals().get("__file__", "skeleton/aim_joint_dialog.py")
+    cmds.text(label="Source: " + str(source), align="left")
+    inputs = cmds.textScrollList(height=100, allowMultiSelection=True)
+    input_ids = []
 
-    def update_angle(*_):
-        is_degrees = cmds.radioButtonGrp(mode, query=True, select=True) == 1
-        if is_degrees:
-            angle = cmds.floatSliderGrp(degrees, query=True, value=True)
-            cmds.floatSliderGrp(normalized, edit=True, value=angle / 180.0)
-        else:
-            angle = cmds.floatSliderGrp(normalized, query=True, value=True) * 180.0
-            cmds.floatSliderGrp(degrees, edit=True, value=angle)
-        cmds.text(angle_label, edit=True, label="{:.2f}° = {:.3f} | +X 방향 유지".format(
-            angle, angle / 180.0))
+    def load(*_):
+        nodes = cmds.ls(selection=True, long=True, type="joint") or []
+        input_ids[:] = [_uuid(n) for n in nodes]
+        cmds.textScrollList(inputs, edit=True, removeAll=True)
+        if nodes:
+            cmds.textScrollList(inputs, edit=True, append=nodes)
 
-    def switch_mode(*_):
-        is_degrees = cmds.radioButtonGrp(mode, query=True, select=True) == 1
-        cmds.floatSliderGrp(degrees, edit=True, visible=is_degrees)
-        cmds.floatSliderGrp(normalized, edit=True, visible=not is_degrees)
-        update_angle()
-
-    cmds.radioButtonGrp(mode, edit=True, changeCommand=switch_mode)
-    for slider in (degrees, normalized):
-        cmds.floatSliderGrp(slider, edit=True, changeCommand=update_angle, dragCommand=update_angle)
-    cmds.text(label="Preserve Children ON → 모양 유지하며 Aim + Freeze → OFF", align="left")
-    cmds.text(label="자식 로컬 값은 보정됨. 말단·방향 없는 평균 건너뜀. 스킨·입력 연결 중단.", align="left")
-    output = cmds.scrollField(editable=False, wordWrap=False, height=140)
+    cmds.button(label="Load Selected Joints as Input", command=load)
+    aim = cmds.optionMenu(label="Aim Axis")
+    for axis in AXES:
+        cmds.menuItem(label=axis)
+    up = cmds.optionMenu(label="Up Axis")
+    for axis in AXES:
+        cmds.menuItem(label=axis)
+    cmds.optionMenu(up, edit=True, value="+Z")
+    reference = cmds.optionMenu(label="Object Up Reference")
+    cmds.menuItem(label="Direct child local Up axis (offset object)")
+    cmds.menuItem(label="Chain end position (local axis fallback)")
+    twist = cmds.floatSliderGrp(label="Twist degrees", field=True, minValue=-180,
+                                maxValue=180, fieldMinValue=-180, fieldMaxValue=180, value=0)
+    cmds.text(label="Preserve Children ON > Aim > Delete Constraint > Freeze Rotation > OFF", align="left")
+    cmds.text(label="Leaf joints are skipped. Aim and Up must use different axes.", align="left")
+    output = cmds.scrollField(editable=False, wordWrap=True, height=120)
 
     def apply(*_):
         try:
-            update_angle()
-            angle = cmds.floatSliderGrp(degrees, query=True, value=True)
-            result = aim_selected_joints(twist_degrees=angle)
-            cmds.scrollField(output, edit=True, text="\n".join(result) + "\n완료. Undo: Ctrl+Z")
+            if not input_ids:
+                raise RuntimeError("Load selected joints first")
+            result = aim_selected_joints(
+                joints=[_path(uid) for uid in input_ids],
+                aim_axis=cmds.optionMenu(aim, query=True, value=True),
+                up_axis=cmds.optionMenu(up, query=True, value=True),
+                up_mode="child_axis" if cmds.optionMenu(reference, query=True, select=True) == 1 else "chain_end",
+                twist_degrees=cmds.floatSliderGrp(twist, query=True, value=True))
+            cmds.scrollField(output, edit=True, text="\n".join(result) + "\nDone. Preserve Children OFF.")
         except Exception as exc:
             cmds.scrollField(output, edit=True, text=str(exc))
             cmds.warning(str(exc))
 
-    cmds.button(label="선택 Joint 정렬 + Freeze Rotation", height=36, command=apply)
+    cmds.button(label="Apply Aim + Freeze Rotation", height=36, command=apply)
+    load()
     cmds.showWindow(window)
     return window
 
 
-if __name__ == "__main__":
+if globals().get("__name__", "__main__") in ("__main__", "builtins"):
     show_dialog()
