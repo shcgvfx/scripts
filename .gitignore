@@ -2,3 +2,9 @@
 site-packages/
 # 사용자 요청으로 제외하는 파일입니다.
 Python_5.py
+/controller/curveRecreator_py3/
+/controller/install_curve_recreator_shelf.py
+__pycache__/
+*.py[cod]
+/mcp_connect/backups/
+/validation/results/

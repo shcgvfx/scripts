@@ -1,0 +1,8 @@
+{
+  "mca_maya_mcp/server.py": "dda182afdf430bade212da38e29a46f78baea3a6b9c4c15ca356510f2379b524",
+  "mca_maya_mcp/node_editor.py": null,
+  "mca_maya_mcp/node_inspect_runtime.py": null,
+  "tests/test_server.py": "7309226cb74d5e05f84944856e515f30a238f627f4ec1e675bec250844484eb6",
+  "tests/test_node_editor.py": null,
+  "README.md": "6ea3c032d7d71b29a3887d5687456ac4f5901f4a03c3ff1de2f562ac151fcdbc"
+}

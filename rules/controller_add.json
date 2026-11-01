@@ -16,6 +16,12 @@
       "distance": 0.0
     },
     {
+      "pattern": "*04*",
+      "normal": "X",
+      "move": "Y",
+      "distance": 0.0
+    },
+    {
       "pattern": "M_*",
       "normal": "Y",
       "move": "Y",
@@ -23,8 +29,8 @@
     },
     {
       "pattern": "Finger*",
-      "normal": "Z",
-      "move": "Z",
+      "normal": "X",
+      "move": "X",
       "distance": 1.0
     }
   ]

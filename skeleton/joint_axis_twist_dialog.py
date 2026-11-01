@@ -107,8 +107,8 @@ def make_pairs(sources, targets, fill="hierarchy"):
     return list(zip(sources, targets))
 
 
-def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1):
-    """Twist about each joint's current local axis, preserving its direction."""
+def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1, follow_pairs=None):
+    """Twist normal pairs; minimally rotate followers to the planned aim axis."""
     if fixed_axis not in "XYZ" or len(fixed_axis) != 1:
         raise ValueError("Invalid fixed axis")
     if aim_axis not in "XYZ" or len(aim_axis) != 1 or fixed_axis == aim_axis:
@@ -116,12 +116,15 @@ def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1):
     if aim_sign not in (-1, 1):
         raise ValueError("Invalid aim sign")
     pairs = [(_joint(s), _joint(t)) for s, t in pairs]
-    if not pairs or len({s for s, _ in pairs}) != len(pairs):
+    follow_pairs = [(_joint(s), _joint(t)) for s, t in (follow_pairs or [])]
+    all_pairs = pairs + follow_pairs
+    if not pairs or len({s for s, _ in all_pairs}) != len(all_pairs):
         raise RuntimeError("Sources must be nonempty and unique.")
     if not cmds.undoInfo(query=True, state=True):
         raise RuntimeError("Enable Maya Undo before applying.")
     jobs, before = [], {}
-    for source, target in pairs:
+    planned = {}
+    for index, (source, target) in enumerate(all_pairs):
         if source == target:
             raise RuntimeError("A joint cannot aim at itself: " + source)
         _check_transform(source)
@@ -130,20 +133,33 @@ def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1):
         matrix = _matrix(source)
         origin = om.MVector(*matrix[12:15])
         fixed = _axis(matrix, fixed_axis)
-        direction = om.MVector(*_matrix(target)[12:15]) - origin
+        if index >= len(pairs):
+            if target not in planned:
+                raise RuntimeError("Axis follow requires a previously planned joint: " + target)
+            direction = planned[target]
+        else:
+            direction = om.MVector(*_matrix(target)[12:15]) - origin
         if direction.length() < EPS:
             raise RuntimeError("Source and target overlap: " + source)
-        projected = direction - fixed * (direction * fixed)
+        following = index >= len(pairs)
+        projected = om.MVector(direction) if following else direction - fixed * (direction * fixed)
         if projected.length() / direction.length() < EPS:
             raise RuntimeError("Target lies on the fixed axis; twist is undefined: " + source)
         projected.normalize()
+        if following:
+            # Follow only the aim direction, without copying the target's roll
+            # or projecting onto this joint's original fixed-axis plane.
+            fixed = None
+        planned[source] = projected
         jobs.append((source, fixed, projected, origin))
         affected = [source] + (cmds.listRelatives(source, allDescendents=True, fullPath=True, type="transform") or [])
         for node in affected:
             before[node] = _matrix(node)
     intended = {s: (f, p, o) for s, f, p, o in jobs}
-    # Snapshot target positions and axes above; process ancestors before children.
-    jobs.sort(key=lambda job: job[0].count("|"))
+    followers = dict(follow_pairs)
+    # Finish ordinary chains first, then follow their actual final world axes.
+    # Within each phase process ancestors before children.
+    jobs.sort(key=lambda job: (job[0] in followers, job[0].count("|")))
     error = None
     cmds.undoInfo(openChunk=True, chunkName="MCA Joint Axis Twist")
     try:
@@ -152,8 +168,13 @@ def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1):
             saved = [(child, _matrix(child)) for child in children]
             matrix = _matrix(source)
             current = _axis(matrix, aim_axis) * aim_sign
-            angle = math.atan2(fixed * (current ^ projected), current * projected)
-            rotation = om.MQuaternion(angle, fixed)
+            if fixed is None:
+                projected = _axis(_matrix(followers[source]), aim_axis) * aim_sign
+                intended[source] = (None, projected, origin)
+                rotation = current.rotateTo(projected)
+            else:
+                angle = math.atan2(fixed * (current ^ projected), current * projected)
+                rotation = om.MQuaternion(angle, fixed)
             for offset in (0, 4, 8):
                 vector = om.MVector(*matrix[offset:offset + 3]).rotateBy(rotation)
                 matrix[offset:offset + 3] = list(vector)
@@ -164,12 +185,15 @@ def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1):
             after = _matrix(node)
             if node in intended:
                 fixed, projected, origin = intended[node]
-                if (_axis(after, fixed_axis) * fixed < 1 - EPS or
+                if ((fixed is not None and _axis(after, fixed_axis) * fixed < 1 - EPS) or
                         _axis(after, aim_axis) * projected * aim_sign < 1 - EPS or
                         (om.MVector(*after[12:15]) - origin).length() > EPS):
                     raise RuntimeError("Axis/position verification failed: " + node)
             elif max(abs(a - b) for a, b in zip(after, matrix)) > EPS:
                 raise RuntimeError("Child world transform verification failed: " + node)
+        for source, target in follow_pairs:
+            if _axis(_matrix(source), aim_axis) * _axis(_matrix(target), aim_axis) < 1 - EPS:
+                raise RuntimeError("Follow axis mismatch: {} -> {}".format(source, target))
     except Exception as exc:
         error = exc
     finally:
@@ -245,7 +269,7 @@ def build_chain_pairs(chains, reference_index=0, automatic_order=True):
 def show_dialog():
     if cmds.window(WINDOW, exists=True):
         cmds.deleteUI(WINDOW)
-    window = cmds.window(WINDOW, title="체인 축 정렬 v2 | 단일 Input", widthHeight=(780, 780))
+    window = cmds.window(WINDOW, title="체인 축 정렬 v3 | 최종 축 방향 일치", widthHeight=(780, 850))
     cmds.scrollLayout(childResizable=True)
     cmds.columnLayout(adjustableColumn=True, rowSpacing=7)
     cmds.text(label="① Outliner에서 기준 + 정렬할 joint 전체를 선택 → Input에 넣기", align="left")
@@ -254,9 +278,11 @@ def show_dialog():
     cmds.text(label="Input — joint 이름/전체 경로를 여러 줄로 붙여넣을 수도 있습니다.", align="left")
     input_box = cmds.scrollField(height=145, wordWrap=False, text="")
     cmds.button(label="Input 내용으로 다시 자동 매칭", command=lambda *_: guarded_load())
-    reference = cmds.optionMenu(label="② 유지할 기준 체인", changeCommand=lambda *_: preview())
+    reference = cmds.optionMenu(label="② 연결 시작 체인 (대상 없음)", changeCommand=lambda *_: preview())
     auto = cmds.checkBox(label="기준에서 가까운 체인 순서로 연결 (해제: Input의 체인 순서)", value=True,
                          changeCommand=lambda *_: preview())
+    follow = cmds.checkBox(label="대상이 없는 체인: 이전 체인의 '대상을 향할 축' 방향만 따름 (기본 켜짐)", value=True,
+                           changeCommand=lambda *_: preview())
     fixed = cmds.optionMenuGrp(label="보존할 현재 joint 축", changeCommand=lambda *_: preview())
     for label in "XYZ":
         cmds.menuItem(label=label)
@@ -265,7 +291,8 @@ def show_dialog():
         cmds.menuItem(label=label)
     cmds.text(label="기본: 각 joint의 현재 X방향 보존 → X축 주위로 비틀어 +Z 정렬", align="left")
     cmds.text(label="Z는 X축에 수직인 평면에서 대상에 가장 가까운 방향으로 정렬됩니다.", align="left")
-    cmds.text(label="같은 단계끼리 연결 / 대상이 짧으면 마지막 joint 사용 / 기준 체인은 유지", align="left")
+    cmds.text(label="대상 없는 체인은 예외: 향할 축만 최소 회전으로 일치시킵니다. 보존 축은 복사하지 않으며 회전될 수 있습니다.", align="left")
+    cmds.text(label="같은 단계끼리 연결 / 대상이 짧으면 마지막 joint 사용 / 대상 없는 체인은 인접 체인의 정렬된 축 사용", align="left")
     report = cmds.scrollField(height=185, editable=False, wordWrap=False)
     status = cmds.text(label="입력 대기", align="left")
     cmds.button(label="③ 자동 정렬 적용", height=42, command=lambda *_: apply())
@@ -313,7 +340,14 @@ def show_dialog():
     def preview():
         try:
             pairs, chains, _, _ = resolve()
-            lines = ["기준 유지: " + chains[0][0].rsplit("|", 1)[-1], ""]
+            following = cmds.checkBox(follow, query=True, value=True)
+            lines = [("대상 없는 체인: " if following else "기준 유지: ") + chains[0][0].rsplit("|", 1)[-1], ""]
+            if following:
+                lines.append("{}: {}의 정렬된 '대상을 향할 축'만 따름 (최소 회전, 보존 축 복사 안 함)".format(
+                    chains[0][0].rsplit("|", 1)[-1], chains[1][0].rsplit("|", 1)[-1]))
+                for i, node in enumerate(chains[0]):
+                    target = chains[1][min(i, len(chains[1]) - 1)]
+                    lines.append("  軸 {} = {}".format(node.rsplit("|", 1)[-1], target.rsplit("|", 1)[-1]))
             for target, source in zip(chains, chains[1:]):
                 lines.append("{} → {}".format(source[0].rsplit("|", 1)[-1], target[0].rsplit("|", 1)[-1]))
             lines += ["", "마디별 자동 매칭:"]
@@ -341,9 +375,19 @@ def show_dialog():
 
     def apply():
         try:
-            pairs, _, f, a = resolve()
-            count = apply_twist(pairs, f, a[1], 1 if a[0] == "+" else -1)
-            cmds.text(status, edit=True, label="{}개 정렬 완료. 기준 체인 유지 / Ctrl+Z로 전체 복원.".format(count))
+            pairs, chains, f, a = resolve()
+            follow_pairs = []
+            if cmds.checkBox(follow, query=True, value=True):
+                follow_pairs = [(node, chains[1][min(i, len(chains[1]) - 1)])
+                                for i, node in enumerate(chains[0])]
+            count = apply_twist(pairs, f, a[1], 1 if a[0] == "+" else -1, follow_pairs)
+            detail = ""
+            if follow_pairs:
+                angles = [math.degrees(math.acos(max(-1.0, min(1.0,
+                    _axis(_matrix(s), a[1]) * _axis(_matrix(t), a[1]))))) for s, t in follow_pairs]
+                detail = " {} ↔ {}: {}축 최대 차이 {:.6f}°.".format(
+                    chains[0][0].rsplit("|", 1)[-1], chains[1][0].rsplit("|", 1)[-1], a[1], max(angles))
+            cmds.text(status, edit=True, label="{}개 정렬 완료.{} Ctrl+Z로 전체 복원.".format(count, detail))
         except Exception as exc:
             error(exc)
 
