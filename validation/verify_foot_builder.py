@@ -54,7 +54,7 @@ try:
         assert math.dist(c.xform(n,q=True,ws=True,t=True), p) < 1e-4, n
     for n, p in points.items():
         assert math.dist(c.xform(n,q=True,ws=True,t=True), p) < 1e-3, n
-    assert len(c.ls(namespace+':*',type='nurbsCurve')) == 16
+    assert len(c.ls(namespace+':*',type='nurbsCurve')) == 21
     assert c.isConnected(namespace+':l_foot_rotate_ctrl.rotateY', namespace+':L_Rev_Pivot.rotateY')
     assert c.listConnections(namespace+':L_Rev_Ball.rotateX',s=True,d=False)
     assert c.listConnections(result['handles'][0]+'.poleVectorX',s=True,d=False,type='poleVectorConstraint')
@@ -81,7 +81,7 @@ try:
         raise AssertionError('Existing IK was not rejected')
     assert len(c.ls()) == count
     summary = {'passed': True, 'namespace_case':reuse_mode, 'live_namespace_protected':True,
-               'bank_mode': bank_mode, 'three_ik_handles': True, 'curves': 16,
+               'bank_mode': bank_mode, 'three_ik_handles': True, 'curves': 21,
                'roll_graph_preserved': True, 'pole_constraint': True,
                'original_disconnected_orient_constraint_preserved': True,
                'target_positions_preserved': True, 'scene_globals_preserved': True,

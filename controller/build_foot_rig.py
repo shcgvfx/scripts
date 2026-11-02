@@ -10,6 +10,7 @@ Existing IK on the target chain is rejected, rather than double-driving it.
 import importlib.util
 import math
 import re
+import runpy
 from pathlib import Path
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
@@ -104,6 +105,108 @@ def _mirror_channel_preserve_world(control):
         raise RuntimeError('Mirrored controller frame could not be preserved: '+control)
 
 
+def _rotation_frame(ball_matrix):
+    """Controller X=-Ball Z, Y=Ball Y, Z=Ball X (right-handed frame)."""
+    frame = list(ball_matrix)
+    frame[0:3] = [-v for v in ball_matrix[8:11]]
+    frame[8:11] = ball_matrix[0:3]
+    return frame
+
+
+def _repair_roll_graph(control, roles):
+    """Split heel/toe roll using condition outputs, not its input colors.
+
+    Positive X: roll about Toe/Ball according to Weight. Negative X: roll
+    about Heel, lifting the toe target. Never add the same raw X to both.
+    """
+    prefix = control.rsplit('|',1)[-1].rsplit(':',1)[0]+':'
+    condition = prefix+'condition2'
+    blend = prefix+'blendColors1'
+    for src,dst in (
+            (condition+'.outColorR',blend+'.color1R'),
+            (condition+'.outColorR',blend+'.color2G'),
+            (condition+'.outColorG',prefix+'unitConversion11.input'),
+            (blend+'.outputG',prefix+'unitConversion13.input')):
+        cmds.connectAttr(src,dst,force=True)
+    cmds.setAttr(blend+'.color1G',0)
+    cmds.setAttr(blend+'.color2R',0)
+
+
+def _ball_reverse_axes(plan, ball_matrix):
+    """Align the actual roll/bank axes, preserving pivots and child matrices.
+
+    Rotate channels remain owned by the captured utility graph. Static frame
+    corrections live in offsetParentMatrix, before those rotations evaluate.
+    """
+    ball_matrix = _rotation_frame(ball_matrix)
+    reverse = set(plan['roles'].values())
+    top = plan['roles']['CBank']
+    nodes = [top]+(cmds.listRelatives(top,ad=True,fullPath=True) or [])
+    nodes = sorted([n for n in nodes if cmds.objectType(n,isAType='transform')
+                    and not cmds.nodeType(n).endswith('Constraint')],key=lambda n:n.count('|'))
+    worlds = {n:cmds.xform(n,q=True,ws=True,m=True) for n in nodes}
+    for n in nodes:
+        if not cmds.getAttr(n+'.offsetParentMatrix',settable=True):
+            raise RuntimeError('Locked or driven offsetParentMatrix: '+n)
+        if n in reverse:
+            for axis in 'XYZ':
+                plug = n+'.rotate'+axis
+                if abs(cmds.getAttr(plug))>1e-7 and not cmds.getAttr(plug,settable=True):
+                    raise RuntimeError('Reset foot roll/bank channels before aligning axes.')
+    for n in nodes:
+        desired = list(worlds[n])
+        if n in reverse:
+            for axis in 'XYZ':
+                if cmds.getAttr(n+'.rotate'+axis,settable=True):
+                    cmds.setAttr(n+'.rotate'+axis,0)
+            for i in (0,4,8):
+                axis = om.MVector(ball_matrix[i:i+3]).normal()
+                size = om.MVector(desired[i:i+3]).length()
+                desired[i:i+3] = [v*size for v in axis]
+        parent = cmds.listRelatives(n,parent=True,fullPath=True) or []
+        parent_world = om.MMatrix(cmds.xform(parent[0],q=True,ws=True,m=True)) if parent else om.MMatrix()
+        local = om.MMatrix(cmds.getAttr(n+'.matrix'))
+        correction = local.inverse()*om.MMatrix(desired)*parent_world.inverse()
+        cmds.setAttr(n+'.offsetParentMatrix',*list(correction),type='matrix')
+        actual = cmds.xform(n,q=True,ws=True,m=True)
+        if max(abs(a-b) for a,b in zip(actual,desired))>1e-5:
+            raise RuntimeError('Reverse-foot axis alignment failed: '+n)
+
+
+def _ball_rotation_control(control, ball_matrix):
+    """Install curveRecreator RotationControl and snapshot the Ball world axes."""
+    ball_matrix = _rotation_frame(ball_matrix)
+    shapes = cmds.listRelatives(control, shapes=True, fullPath=True, type='nurbsCurve') or []
+    coords = [cmds.pointPosition(cv, local=True) for shape in shapes
+              for cv in cmds.ls(shape+'.cv[*]', flatten=True)]
+    width = max(max(p[i] for p in coords)-min(p[i] for p in coords) for i in range(3))
+    preset = runpy.run_path(str(ASSET_DIR/'foot_rotation_control.py'), run_name='__curve_preset__')
+    temporary = preset['list'][0]
+    new_shapes = cmds.listRelatives(temporary, shapes=True, fullPath=True, type='nurbsCurve') or []
+    cvs = [cv for shape in new_shapes for cv in cmds.ls(shape+'.cv[*]', flatten=True)]
+    points = [cmds.pointPosition(cv, local=True) for cv in cvs]
+    size = max(max(p[i] for p in points)-min(p[i] for p in points) for i in range(3))
+    for cv,p in zip(cvs,points):
+        cmds.xform(cv, objectSpace=True, translation=[v*width/size for v in p])
+    cmds.delete(shapes)
+    for shape in new_shapes:
+        cmds.parent(shape, control, relative=True, shape=True)
+    cmds.delete(temporary)
+    world = cmds.xform(control,q=True,ws=True,m=True)
+    desired = list(world)
+    for i in (0,4,8):
+        axis = om.MVector(ball_matrix[i:i+3]).normal()
+        size = om.MVector(world[i:i+3]).length()
+        desired[i:i+3] = [v*size for v in axis]
+    parent = cmds.listRelatives(control,parent=True,fullPath=True)[0]
+    local = om.MMatrix(cmds.getAttr(control+'.matrix'))
+    offset = om.MMatrix(cmds.getAttr(control+'.offsetParentMatrix'))
+    cmds.xform(parent,ws=True,m=list((local*offset).inverse()*om.MMatrix(desired)))
+    actual = cmds.xform(control,q=True,ws=True,m=True)
+    if max(abs(a-b) for a,b in zip(actual,desired))>1e-5:
+        raise RuntimeError('Could not align rotation control to Ball axes.')
+
+
 def pole_position(points, mirrored=False):
     """Template-relative distance/direction, projected across the target leg."""
     h,k,a,_,t = [om.MVector(p) for p in points]
@@ -146,6 +249,32 @@ def _match_knee_twist(handle, chain, points):
     cmds.setAttr(handle+'.twist',best[1])
 
 
+def _center_pole_group(control, group):
+    """Put the PV group's transform origin at its control, preserving children.
+
+    The captured asset stores most PV placement on the child's translate.
+    Transfer that offset to the group so its displayed axes are at the PV.
+    """
+    if (cmds.listRelatives(control,parent=True,fullPath=True) or []) != (cmds.ls(group,long=True) or []):
+        raise RuntimeError('PV control must be directly below its group.')
+    children = cmds.listRelatives(group,children=True,fullPath=True) or []
+    children = [n for n in children if cmds.objectType(n,isAType='transform')]
+    worlds = {n:cmds.xform(n,q=True,ws=True,m=True) for n in children}
+    for n,attrs in [(group,['translate'+a for a in 'XYZ'])]+[
+            (n,[attr+a for attr in ('translate','rotate','scale') for a in 'XYZ']) for n in children]:
+        for attr in attrs:
+            if not cmds.getAttr(n+'.'+attr,settable=True):
+                raise RuntimeError('Locked or driven PV placement channel: '+n+'.'+attr)
+    position = cmds.xform(control,q=True,ws=True,t=True)
+    cmds.xform(group,ws=True,t=position)
+    for child,world in worlds.items():
+        cmds.xform(child,ws=True,m=world)
+        if max(abs(a-b) for a,b in zip(world,cmds.xform(child,q=True,ws=True,m=True)))>1e-5:
+            raise RuntimeError('PV group centering moved a child: '+child)
+    if math.dist(cmds.xform(group,q=True,ws=True,t=True),position)>1e-5:
+        raise RuntimeError('PV group origin did not match its controller.')
+
+
 def reposition_foot_pole(hip,toe,control,group,handle,manage_undo=True):
     """Repair existing PV placement without rebuilding or moving the leg."""
     chain = _chain(hip,toe)
@@ -170,6 +299,7 @@ def reposition_foot_pole(hip,toe,control,group,handle,manage_undo=True):
         cmds.undoInfo(openChunk=True,chunkName='Repair foot pole-vector placement')
     try:
         cmds.xform(group,ws=True,t=[group_pos[i]+pole[i]-old[i] for i in range(3)])
+        _center_pole_group(control,group)
         _match_knee_twist(handle,chain,points)
         for n,p in zip(chain,points):
             if math.dist(cmds.xform(n,q=True,ws=True,t=True),p)>1e-3:
@@ -333,6 +463,7 @@ def build_foot_rig(hip='l_hip', toe='l_toe', namespace=None, bank_mode='keep'):
         old = cmds.xform(pv_ctrl, q=True, ws=True, t=True)
         p = cmds.xform(pv_group, q=True, ws=True, t=True)
         cmds.xform(pv_group, ws=True, t=[p[i]+pole[i]-old[i] for i in range(3)])
+        _center_pole_group(pv_ctrl,pv_group)
 
         align = _alignment()
         plan = align.make_plan(chain[2], chain[3], chain[4], node('L_Foot_ctrlGrp'), bank_mode)
@@ -340,6 +471,9 @@ def build_foot_rig(hip='l_hip', toe='l_toe', namespace=None, bank_mode='keep'):
         if mirrored:
             _mirror_channel_preserve_world(node('l_foot_ctrl'))
             _mirror_channel_preserve_world(node('l_foot_rotate_ctrl'))
+        _ball_reverse_axes(plan, matrices[chain[3]])
+        _ball_rotation_control(node('l_foot_rotate_ctrl'), matrices[chain[3]])
+        _repair_roll_graph(node('l_foot_rotate_ctrl'),plan['roles'])
         # Preserve the current bend as the RP solver's reference, including
         # imported skeletons whose jointOrient does not encode their pose.
         for joint in chain:
@@ -427,7 +561,7 @@ def show():
     window = 'mcaBuildReverseFoot'
     if cmds.window(window, exists=True):
         cmds.deleteUI(window)
-    cmds.window(window, title='Build foot rig v5 - L/R mirrored controls', widthHeight=(650, 300))
+    cmds.window(window, title='Build foot rig v6 - Ball-aligned rotation control', widthHeight=(650, 300))
     cmds.columnLayout(adj=True, rowSpacing=8)
     cmds.text(label='Select Hip or Hip > Knee > Ankle > Ball > Toe. No selection = empty inputs.',align='left')
     fields = [cmds.textFieldGrp(label=role+' joint',text='') for role in ('Hip','Knee','Ankle','Ball','Toe')]

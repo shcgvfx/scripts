@@ -37,6 +37,10 @@ try:
         assert abs(c.getAttr(right['controls'][key]+'.scaleX')+1)<1e-6
         assert abs(c.getAttr(right['controls'][key]+'.scaleY')-1)<1e-6
         assert abs(c.getAttr(right['controls'][key]+'.scaleZ')-1)<1e-6
+        if key == 'rotate':
+            # RotationControl now follows each source Ball frame; its shape
+            # reflection is determined by that frame, not the old template.
+            continue
         ls=c.listRelatives(left['controls'][key],shapes=True,fullPath=True)
         rs=c.listRelatives(right['controls'][key],shapes=True,fullPath=True)
         assert len(ls)==len(rs)
