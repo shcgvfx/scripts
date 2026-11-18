@@ -150,7 +150,9 @@ def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1, follow_pairs=No
             # Follow only the aim direction, without copying the target's roll
             # or projecting onto this joint's original fixed-axis plane.
             fixed = None
-        planned[source] = projected
+        # Store the resulting world-space aim direction (the signed local axis),
+        # so a follower can inherit the same direction for either + or - aim.
+        planned[source] = projected * aim_sign
         jobs.append((source, fixed, projected, origin))
         affected = [source] + (cmds.listRelatives(source, allDescendents=True, fullPath=True, type="transform") or [])
         for node in affected:
@@ -169,6 +171,8 @@ def apply_twist(pairs, fixed_axis="X", aim_axis="Z", aim_sign=1, follow_pairs=No
             matrix = _matrix(source)
             current = _axis(matrix, aim_axis) * aim_sign
             if fixed is None:
+                # current and projected are both expressed as the requested
+                # signed aim direction. This keeps rotateTo stable for -X/-Y/-Z.
                 projected = _axis(_matrix(followers[source]), aim_axis) * aim_sign
                 intended[source] = (None, projected, origin)
                 rotation = current.rotateTo(projected)

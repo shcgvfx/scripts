@@ -26,12 +26,12 @@ def run():
         handles.append(handle)
     tips = dict(zip(module.FINGERS, handles[1:]))
     joints = module.create_hand_skeleton(handles[0], tips)
-    assert len(joints) == len(cmds.ls(type="joint")) == 20
+    assert len(joints) == len(cmds.ls(type="joint")) == 21
     assert len(cmds.listRelatives(joints[0], children=True, type="joint")) == 5
     root_position = om.MVector(cmds.xform(joints[0], q=True, ws=True, t=True))
     for finger in module.FINGERS:
         chain = [j for j in joints if "_" + finger + "_" in j.rsplit("|", 1)[-1]]
-        assert len(chain) == (3 if finger == "thumb" else 4)
+        assert len(chain) == 4
         base_position = om.MVector(cmds.xform(chain[0], q=True, ws=True, t=True))
         tip_position = om.MVector(cmds.xform(chain[-1], q=True, ws=True, t=True))
         assert abs(math.degrees((base_position - root_position).angle(tip_position - base_position)) - 5) < 1e-6
@@ -40,14 +40,14 @@ def run():
     cmds.undo()
     assert not cmds.ls(type="joint")
     splits = {f: (7, 3) for f in module.FINGERS}
-    segments = {f: (2, 1) if f == "thumb" else (2, 1, 1) for f in module.FINGERS}
+    segments = {f: (2, 1, 1) for f in module.FINGERS}
     zeros = {f: 0 for f in module.FINGERS}
     joints = module.create_hand_skeleton(handles[0], tips, splits, segments, angles=zeros)
     center = cmds.xform(handles[0], q=True, ws=True, rp=True)
     offset = 1
     for f in module.FINGERS:
         tip = cmds.xform(tips[f], q=True, ws=True, rp=True)
-        fractions = (0.3, 0.3 + 0.7 * 2 / 3, 1) if f == "thumb" else (0.3, 0.65, 0.825, 1)
+        fractions = (0.3, 0.65, 0.825, 1)
         for t in fractions:
             actual = cmds.xform(joints[offset], q=True, ws=True, t=True)
             expected = [a + (b - a) * t for a, b in zip(center, tip)]
@@ -75,7 +75,7 @@ def run():
     saved = {n: cmds.xform(n, q=True, ws=True, matrix=True) for n in (existing, old_child)}
     before = set(cmds.ls(type="joint", long=True))
     new = module.create_hand_skeleton(existing, tips, prefix="reuse", root_mode="joint", angles=zeros)
-    assert len(new) == 19
+    assert len(new) == 20
     for f in module.FINGERS:
         branch = next(n for n in new if n.endswith("_" + f + "_01_JNT"))
         assert cmds.listRelatives(branch, parent=True, fullPath=True) == [existing]
@@ -140,9 +140,9 @@ def run():
     assert set(cmds.ls(type="joint", long=True)) == before
     for n, matrix in saved.items():
         assert cmds.xform(n, q=True, ws=True, matrix=True) == matrix
-    return {"status": "passed", "checks": ["20 joints", "five branches and parent-child chains",
+    return {"status": "passed", "checks": ["21 joints", "five branches and parent-child chains",
             "single undo", "custom split and segment positions", "invalid input leaves scene unchanged",
-            "existing rotated/scaled root: 19 new joints at expected positions",
+            "existing rotated/scaled root: 20 new joints at expected positions",
             "existing root and child unchanged", "existing root survives undo and failed creation",
             "default 5 degree bend", "signed bend angles preserve endpoints and length ratios",
             "finger subdivisions remain straight", "per-finger bends under rotated/scaled existing root"]}

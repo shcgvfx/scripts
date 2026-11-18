@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Maya 2024 hand skeleton. Execute this file to open the dialog.
 
-Center cluster: 20 new joints. Existing Hand Root joint: 19 new joints.
+Center cluster: 21 new joints. Existing Hand Root joint: 20 new joints.
 Ratio order: tip-to-base : base-to-center; segments run base-to-tip.
 Root-to-base and base-to-tip form a bend (default 5 degrees, 0 = straight).
 Finger segments remain collinear. No binding/constraints. One Undo removes a build.
@@ -134,7 +134,7 @@ def _orient_existing_branch(chain, points):
 
 def create_hand_skeleton(center, tips, splits=None, segments=None, prefix="hand", radius=1.0,
                          root_mode="cluster", angles=None, bend_reference="auto"):
-    """Return only new joints: cluster root = 20; existing joint root = 19."""
+    """Return only new joints: cluster root = 21; existing joint root = 20."""
     if root_mode not in ("cluster", "joint"):
         raise ValueError("Root mode must be cluster or joint.")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix):
@@ -163,7 +163,7 @@ def create_hand_skeleton(center, tips, splits=None, segments=None, prefix="hand"
     splits, segments = splits or {}, segments or {}
     plans = []
     for finger, tip in zip(FINGERS, pivots[1:]):
-        count = 2 if finger == "thumb" else 3
+        count = 3
         weights = segments.get(finger, (1,) * count)
         if len(weights) != count:
             raise ValueError("Wrong segment count for " + finger)
@@ -225,8 +225,8 @@ def sync_root_source(*_):
     use_joint = cmds.radioButtonGrp(WINDOW + "RootMode", query=True, select=True) == 2
     cmds.textFieldButtonGrp(WINDOW + "CenterCluster", edit=True, enable=not use_joint)
     cmds.textFieldButtonGrp(WINDOW + "ExistingRoot", edit=True, enable=use_joint)
-    cmds.text(WINDOW + "Status", edit=True, label="Existing joint is the parent: 19 new finger joints." if use_joint
-              else "Center cluster creates a new root: 20 new joints.")
+    cmds.text(WINDOW + "Status", edit=True, label="Existing joint is the parent: 20 new finger joints." if use_joint
+              else "Center cluster creates a new root: 21 new joints.")
 
 
 def show_dialog():
@@ -234,7 +234,7 @@ def show_dialog():
         cmds.deleteUI(WINDOW)
     if cmds.windowPref(WINDOW, exists=True):
         cmds.windowPref(WINDOW, remove=True)
-    window = cmds.window(WINDOW, title="Hand Cluster Skeleton v1.4 | BASE BEND ANGLES", widthHeight=(780, 820))
+    window = cmds.window(WINDOW, title="Hand Cluster Skeleton v1.5 | BASE BEND ANGLES", widthHeight=(780, 820))
     cmds.columnLayout(adjustableColumn=True, rowSpacing=8)
     fields, split_fields, segment_fields = {}, {}, {}
     angle_fields = {}
@@ -260,7 +260,7 @@ def show_dialog():
         buttonLabel="Load Selected Cluster", buttonCommand=lambda *_: load_root("center"))
     fields["root_joint"] = cmds.textFieldButtonGrp(WINDOW + "ExistingRoot", label="Hand Root JNT",
         buttonLabel="Load Selected JNT", enable=False, buttonCommand=lambda *_: load_root("root_joint"))
-    status = cmds.text(WINDOW + "Status", label="Center cluster creates a new root: 20 new joints.", align="left")
+    status = cmds.text(WINDOW + "Status", label="Center cluster creates a new root: 21 new joints.", align="left")
     cmds.setParent("..")
     cmds.setParent("..")
     cmds.scrollLayout(childResizable=True, height=590)
@@ -310,7 +310,7 @@ def show_dialog():
             cmds.text(status, edit=True, label=str(exc))
 
     for finger in FINGERS:
-        cmds.frameLayout(label=finger.capitalize() + (" | 3 joints" if finger == "thumb" else " | 4 joints"),
+        cmds.frameLayout(label=finger.capitalize() + " | 4 joints",
                          collapsable=False, marginWidth=8, marginHeight=5)
         cmds.columnLayout(adjustableColumn=True, rowSpacing=4)
         fields[finger] = cmds.textFieldButtonGrp(label="Tip cluster", buttonLabel="Load Selected",
@@ -319,7 +319,7 @@ def show_dialog():
                                                   value1=5, value2=5, precision=3)
         angle_fields[finger] = cmds.floatFieldGrp(WINDOW + finger.capitalize() + "BendAngle",
             numberOfFields=1, label="Base Bend Angle (degrees)", value1=5.0, precision=3)
-        count = 2 if finger == "thumb" else 3
+        count = 3
         kwargs = dict(numberOfFields=count, label="Segments (Base > Tip)", value1=1, value2=1, precision=3)
         if count == 3:
             kwargs["value3"] = 1
@@ -337,7 +337,7 @@ def show_dialog():
                                                else "center"], query=True, text=True),
                 {f: cmds.textFieldButtonGrp(fields[f], query=True, text=True) for f in FINGERS},
                 {f: cmds.floatFieldGrp(split_fields[f], query=True, value=True)[:2] for f in FINGERS},
-                {f: cmds.floatFieldGrp(segment_fields[f], query=True, value=True)[:2 if f == "thumb" else 3]
+                {f: cmds.floatFieldGrp(segment_fields[f], query=True, value=True)[:3]
                  for f in FINGERS},
                 prefix=cmds.textFieldGrp(prefix, query=True, text=True).strip(),
                 radius=cmds.floatFieldGrp(radius, query=True, value1=True),
