@@ -1,18 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Maya 2024/2027: preview, unlock selected plugs, and build a finger-follow graph.
-
-Finds *_offset transforms below l_wrist_ctlFollow and matches them to joints
-by normalized leaf name. Each offset channel is multiplied by a switch value;
-Both scaled offset channels are summed into the selected joint rotation axis.
-The default destination is rotateZ.
-"""
+"""Build finger control rotation graphs for matching joints in Maya."""
 import re
 
 import maya.cmds as cmds
 
 WINDOW = "mcaFingerFollowGraphDialog"
-FOLLOW = "L_wrist_env_ctrl"
-SWITCH = "l_arm_IK_FK_switch"
+FOLLOW = "L_wrist_ctl"
+SWITCH = "L_arm_IK_FK_switch"
+WRIST_JOINTS = ""
 
 
 def _leaf(node):
@@ -21,44 +16,100 @@ def _leaf(node):
 
 def _key(name):
     name = _leaf(name).lower()
-    name = re.sub(r"(?:_?offset|_?grp|_?ctl|_?control|_?jnt|_?joint)$", "", name)
+    suffix = re.compile(
+        r"(?:_?offset|_?placement|_?grp|_?ctl|_?control|_?jnt|_?joint|_?env)$"
+    )
+    while True:
+        stripped = suffix.sub("", name)
+        if stripped == name:
+            break
+        name = stripped
     return re.sub(r"[^a-z0-9]", "", name)
 
 
-def discover():
-    follow = cmds.ls(FOLLOW, long=True) or []
-    switch = cmds.ls(SWITCH, long=True) or []
-    if len(follow) != 1 or len(switch) != 1:
-        raise RuntimeError("Expected unique nodes: {} and {}".format(FOLLOW, SWITCH))
-    offsets = cmds.listRelatives(follow[0], allDescendents=True, fullPath=True, type="transform") or []
-    offsets = [n for n in offsets if "offset" in _leaf(n).lower()]
+def _split_names(value):
+    return [item.strip() for item in re.split(r"[;,\n]+", value or "") if item.strip()]
+
+
+def _resolve_many(names, label):
+    result = []
+    for name in names:
+        matches = cmds.ls(name, long=True) or []
+        if len(matches) != 1:
+            raise RuntimeError("{} must resolve uniquely: {} (found {})".format(
+                label, name, len(matches)))
+        if matches[0] not in result:
+            result.append(matches[0])
+    if not result:
+        raise RuntimeError("Enter at least one {}.".format(label))
+    return result
+
+
+def _control_for_offset(offset):
+    descendants = cmds.listRelatives(offset, allDescendents=True,
+                                     fullPath=True, type="transform") or []
+    key = _key(offset)
+    candidates = [node for node in descendants
+                  if _key(node) == key
+                  and re.search(r"(?:_ctl|_control)$", _leaf(node), re.IGNORECASE)]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda node: node.count("|"))
+    depth = candidates[0].count("|")
+    nearest = [node for node in candidates if node.count("|") == depth]
+    return nearest[0] if len(nearest) == 1 else None
+
+
+def discover(follow_names=None, switch_name=SWITCH, wrist_names=None):
+    follows = _resolve_many([FOLLOW] if follow_names is None else follow_names,
+                            "FOLLOW group")
+    wrists = [] if wrist_names is None else wrist_names
+    switches = cmds.ls(switch_name, long=True) or []
+    if len(switches) != 1:
+        raise RuntimeError("SWITCH must resolve uniquely: {} (found {})".format(
+            switch_name, len(switches)))
+    switch = switches[0]
+
+    offsets = []
+    for follow in follows:
+        descendants = cmds.listRelatives(follow, allDescendents=True,
+                                         fullPath=True, type="transform") or []
+        offsets.extend(node for node in descendants
+                       if "offset" in _leaf(node).lower() and node not in offsets)
+    if not offsets:
+        raise RuntimeError("No *_offset transforms found under FOLLOW group(s).")
+
     joints = cmds.ls(type="joint", long=True) or []
+    if wrists:
+        wrist_nodes = _resolve_many(wrists, "wrist joint")
+        invalid = [node for node in wrist_nodes if cmds.nodeType(node) != "joint"]
+        if invalid:
+            raise RuntimeError("Wrist scope accepts joints only: " + ", ".join(invalid))
+        scoped = set(wrist_nodes)
+        for wrist in wrist_nodes:
+            scoped.update(cmds.listRelatives(wrist, allDescendents=True,
+                                             fullPath=True, type="joint") or [])
+        joints = [joint for joint in joints if joint in scoped]
+
+    offset_counts = {}
+    for offset in offsets:
+        offset_counts[_key(offset)] = offset_counts.get(_key(offset), 0) + 1
+
     pairs = []
     for offset in sorted(offsets):
-        key = _key(offset)
-        candidates = [j for j in joints if _key(j) == key]
-        # Some rigs name the joint after the offset's parent/controller.
-        if not candidates:
-            parent = cmds.listRelatives(offset, parent=True, fullPath=True) or []
-            if parent:
-                parent_key = _key(parent[0])
-                candidates = [j for j in joints if _key(j) == parent_key]
-        pairs.append((offset, candidates[0] if len(candidates) == 1 else None))
-    if not pairs:
-        raise RuntimeError("No offset transforms found under " + follow[0])
-    return follow[0], switch[0], pairs
-
-
-def _source(destination):
-    found = cmds.listConnections(destination, source=True, destination=False, plugs=True) or []
-    return found[0] if len(found) == 1 else None
+        candidates = [joint for joint in joints if _key(joint) == _key(offset)]
+        if len(candidates) == 1 and offset_counts[_key(offset)] == 1:
+            joint = candidates[0]
+            pairs.append((offset, _control_for_offset(offset), joint))
+        else:
+            pairs.append((offset, None, None))
+    return follows, switch, pairs
 
 
 def _plug(node, attribute):
-    """Build an attribute plug from Maya's unique non-full DAG name."""
     names = cmds.ls(node, long=False) or []
     if len(names) != 1:
-        raise RuntimeError("Cannot resolve a unique Maya node for plug: " + node + "." + attribute)
+        raise RuntimeError("Cannot resolve unique plug {}.{}".format(node, attribute))
     return names[0] + "." + attribute
 
 
@@ -67,51 +118,13 @@ def _has_attr(node, attribute):
     return len(names) == 1 and cmds.attributeQuery(attribute, node=names[0], exists=True)
 
 
-def _axis_limits(joint, axis):
-    """Return the selected joint rotation range and its enabled min/max flags."""
-    return (cmds.transformLimits(joint, query=True, **{"rotation" + axis: True}),
-            cmds.transformLimits(joint, query=True, **{"enableRotation" + axis: True}))
+def _source(plug):
+    sources = cmds.listConnections(plug, source=True, destination=False, plugs=True) or []
+    return sources[0] if len(sources) == 1 else None
 
 
-def _translate_direction(joint, axis):
-    """Keep translation-driven rotation inside a one-sided joint limit."""
-    limits, enabled = _axis_limits(joint, axis)
-    minimum, maximum = limits
-    negative_allowed = not enabled[0] or minimum < -1e-8
-    positive_allowed = not enabled[1] or maximum > 1e-8
-    if negative_allowed and not positive_allowed:
-        return -1.0
-    return 1.0
-
-
-def _mapped_translate_limits(joint, axis, multiplier, enabled_override=None):
-    """Map a joint rotation range onto offset.translateX through the graph scale."""
-    joint_limits, joint_enabled = _axis_limits(joint, axis)
-    if enabled_override is not None:
-        joint_enabled = enabled_override
-    scale = float(multiplier) * _translate_direction(joint, axis)
-    if abs(scale) < 1e-8:
-        return None
-    low, high = joint_limits
-    if scale > 0.0:
-        return ((low / scale, high / scale), tuple(joint_enabled), scale)
-    return ((high / scale, low / scale),
-            (bool(joint_enabled[1]), bool(joint_enabled[0])), scale)
-
-
-def _same_plug(first, second):
-    if not first or not second or "." not in first or "." not in second:
-        return first == second
-    first_node, first_attr = first.rsplit(".", 1)
-    second_node, second_attr = second.rsplit(".", 1)
-    first_matches = cmds.ls(first_node, long=True) or [first_node]
-    second_matches = cmds.ls(second_node, long=True) or [second_node]
-    return first_attr == second_attr and bool(set(first_matches) & set(second_matches))
-
-
-def _upstream_source(destination):
-    """Unwrap Maya unitConversion nodes inserted between numeric units."""
-    source = _source(destination)
+def _upstream_source(plug):
+    source = _source(plug)
     seen = set()
     while source:
         node = source.rsplit(".", 1)[0]
@@ -122,44 +135,47 @@ def _upstream_source(destination):
     return source
 
 
-def _is_configured(offset, switch, joint, axis):
-    """Whether both scaled offset channels drive the chosen joint rotate axis."""
-    driven_source = _upstream_source(_plug(joint, "rotate" + axis))
-    if not driven_source:
+def _same_plug(first, second):
+    if not first or not second or "." not in first or "." not in second:
+        return first == second
+    first_node, first_attr = first.rsplit(".", 1)
+    second_node, second_attr = second.rsplit(".", 1)
+    first_nodes = cmds.ls(first_node, long=True) or [first_node]
+    second_nodes = cmds.ls(second_node, long=True) or [second_node]
+    return first_attr == second_attr and bool(set(first_nodes) & set(second_nodes))
+
+
+def _is_old_follow_graph(source):
+    if not source or "." not in source:
         return False
-    summation = driven_source.rsplit(".", 1)[0]
-    if not cmds.objExists(summation) or cmds.nodeType(summation) != "plusMinusAverage":
+    node = source.rsplit(".", 1)[0]
+    if not cmds.objExists(node) or cmds.nodeType(node) != "multiplyDivide":
         return False
-    tx_output = _source(summation + ".input1D[0]")
-    rz_output = _source(summation + ".input1D[1]")
-    if not tx_output or not rz_output:
+    return bool(re.search(
+        r"_(?:rotate|translate)_[XYZ]_to_(?:offset_)?translate[XYZ]_md$",
+        _leaf(node), re.IGNORECASE))
+
+
+def _multiplier_name(source_axis):
+    return "FRotate" + source_axis
+
+
+def _is_configured(control, switch, joint, source_axis, destination_axis):
+    destination = _plug(joint, "rotate" + destination_axis)
+    output = _upstream_source(destination)
+    if not output:
         return False
-    tx_direction = tx_output.rsplit(".", 1)[0]
-    rz_node = rz_output.rsplit(".", 1)[0]
-    if cmds.nodeType(tx_direction) != "multiplyDivide" or cmds.nodeType(rz_node) != "multiplyDivide":
+    node = output.rsplit(".", 1)[0]
+    if not cmds.objExists(node) or cmds.nodeType(node) != "multiplyDivide":
         return False
-    tx_source = _source(tx_direction + ".input1X")
-    if not tx_source:
-        return False
-    tx_node = tx_source.rsplit(".", 1)[0]
-    if cmds.nodeType(tx_node) != "multiplyDivide":
-        return False
-    if (cmds.getAttr(summation + ".operation") != 1
-            or cmds.getAttr(tx_node + ".operation") != 1
-            or cmds.getAttr(tx_direction + ".operation") != 1
-            or cmds.getAttr(rz_node + ".operation") != 1):
-        return False
+    factor = _plug(switch, _multiplier_name(source_axis))
     return (
-        _same_plug(driven_source, summation + ".output1D")
-        and _same_plug(tx_output, tx_direction + ".outputX")
-        and _same_plug(tx_source, tx_node + ".outputX")
-        and abs(cmds.getAttr(tx_direction + ".input2X") - _translate_direction(joint, axis)) < 1e-8
-        and not _source(tx_direction + ".input2X")
-        and _same_plug(rz_output, rz_node + ".outputY")
-        and _same_plug(_source(tx_node + ".input1X"), _plug(offset, "translateX"))
-        and _same_plug(_source(tx_node + ".input2X"), _plug(switch, "F_Translate_X"))
-        and _same_plug(_upstream_source(rz_node + ".input1Y"), _plug(offset, "rotateZ"))
-        and _same_plug(_source(rz_node + ".input2Y"), _plug(switch, "FRotateZ")))
+        cmds.getAttr(node + ".operation") == 1
+        and _same_plug(output, node + ".outputX")
+        and _same_plug(_upstream_source(node + ".input1X"),
+                       _plug(control, "rotate" + source_axis))
+        and _same_plug(_upstream_source(node + ".input2X"), factor)
+    )
 
 
 class Dialog:
@@ -168,265 +184,294 @@ class Dialog:
             cmds.deleteUI(WINDOW)
         self.rows = []
         self.window = cmds.window(WINDOW, title="Finger Follow Graph - Preview",
-                                  widthHeight=(800, 540), topLeftCorner=(100, 100))
+                                  widthHeight=(900, 620), topLeftCorner=(100, 100))
         root = cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
-        cmds.text(label="Both scaled offset channels are added and sent to one selected joint rotation axis.", align="left")
-        cmds.rowLayout(numberOfColumns=3, adjustableColumn=2)
-        cmds.text(label="Destination rotation axis:", align="left")
-        self.axis_menu = cmds.optionMenu(changeCommand=lambda *_: self.refresh())
-        for axis in ("Z", "X", "Y"):
+        cmds.text(label="ctl position matches joint; ctl.rotate × switch multiplier → jnt.rotate",
+                  align="left")
+        self.wrist_field = cmds.textFieldButtonGrp(
+            label="Wrist joint scope (multi-select)", text=WRIST_JOINTS,
+            buttonLabel="Add selected",
+            buttonCommand=lambda *_: self.add_selection(self.wrist_field))
+        self.follow_field = cmds.textFieldButtonGrp(
+            label="FOLLOW group(s)", text=FOLLOW, buttonLabel="Add selected",
+            buttonCommand=lambda *_: self.add_selection(self.follow_field))
+        self.switch_field = cmds.textFieldButtonGrp(
+            label="SWITCH multiplier node", text=SWITCH,
+            buttonLabel="Use selected", buttonCommand=lambda *_: self.set_switch_selection())
+
+        cmds.rowLayout(numberOfColumns=4, adjustableColumn=2)
+        cmds.text(label="CTL rotate axis:", align="left")
+        self.source_axis_menu = cmds.optionMenu(changeCommand=lambda *_: self.source_axis_changed())
+        for axis in "XYZ":
             cmds.menuItem(label=axis)
-        cmds.optionMenu(self.axis_menu, edit=True, value="Z")
-        self.lock_others = cmds.checkBox(label="Lock the other two rotate axes after connecting", value=False)
+        cmds.optionMenu(self.source_axis_menu, edit=True, value="X")
+        cmds.text(label="→ Joint rotate axis:", align="left")
+        self.destination_axis_menu = cmds.optionMenu(changeCommand=lambda *_: self.refresh())
+        for axis in "XYZ":
+            cmds.menuItem(label=axis)
+        cmds.optionMenu(self.destination_axis_menu, edit=True, value="X")
         cmds.setParent(root)
-        cmds.rowLayout(numberOfColumns=2, adjustableColumn=2)
-        self.translate_factor = cmds.floatFieldGrp(
-            label="F_Translate_X multiplier", numberOfFields=1, value1=1.0, precision=4)
-        self.rotate_factor = cmds.floatFieldGrp(
-            label="FRotateZ multiplier", numberOfFields=1, value1=1.0, precision=4)
-        cmds.setParent(root)
-        self.match_controller_limits = cmds.checkBox(
-            label="Match each offset.translateX limit to its finger joint rotation limit",
-            value=False, changeCommand=lambda *_: self.refresh())
-        cmds.text(label="Default is rotateZ. Only the selected destination axis can be unlocked here.", align="left")
-        cmds.scrollLayout(height=350, childResizable=True)
+
+        self.multiplier_attr_field = cmds.textFieldGrp(
+            label="Switch multiplier attribute (auto from ctl rotate axis)",
+            text="FRotateX", editable=False)
+        self.multiplier = cmds.floatFieldGrp(
+            label="Multiplier value", numberOfFields=1, value1=1.0, precision=4)
+        self.match_position = cmds.checkBox(
+            label="Match each ctl's world position to its jnt before building",
+            value=True)
+        cmds.text(label=("Rotation only changes the joint rotation. Controller translate is used "
+                         "for joint-position matching, not as a rotation input."), align="left")
+        cmds.scrollLayout(height=345, childResizable=True)
         self.body = cmds.columnLayout(adjustableColumn=True, rowSpacing=3)
-        self.factors_loaded = False
         self.refresh()
         cmds.setParent(root)
-        cmds.rowLayout(numberOfColumns=2)
+        cmds.rowLayout(numberOfColumns=2, adjustableColumn=2)
         cmds.button(label="Refresh preview", width=180, command=lambda *_: self.refresh())
         cmds.button(label="Build graph", width=180, command=lambda *_: self.build())
         cmds.setParent(root)
-        self.output = cmds.scrollField(editable=False, wordWrap=True, height=85, text="Review pairs and unlock selections above.")
+        self.output = cmds.scrollField(editable=False, wordWrap=True, height=84,
+                                       text="Review matched ctl/jnt pairs before building.")
+        self.refresh_multiplier()
         cmds.showWindow(self.window)
-        cmds.window(self.window, edit=True, topLeftCorner=(100, 100))
+
+    def _axis(self, field):
+        return cmds.optionMenu(field, query=True, value=True)
+
+    def _read_names(self, field):
+        return _split_names(cmds.textFieldButtonGrp(field, query=True, text=True))
+
+    def discover(self):
+        switch_names = self._read_names(self.switch_field)
+        if len(switch_names) != 1:
+            raise RuntimeError("Enter exactly one SWITCH node name.")
+        return discover(self._read_names(self.follow_field), switch_names[0],
+                        self._read_names(self.wrist_field))
+
+    def refresh_multiplier(self):
+        axis = self._axis(self.source_axis_menu)
+        attribute = _multiplier_name(axis)
+        cmds.textFieldGrp(self.multiplier_attr_field, edit=True, text=attribute)
+        switch_names = self._read_names(self.switch_field)
+        value = 1.0
+        if (len(switch_names) == 1 and cmds.ls(switch_names[0], long=True)
+                and _has_attr(switch_names[0], attribute)):
+            value = cmds.getAttr(_plug(switch_names[0], attribute))
+        cmds.floatFieldGrp(self.multiplier, edit=True, value1=value)
+
+    def source_axis_changed(self):
+        self.refresh_multiplier()
+        self.refresh()
+
+    def add_selection(self, field):
+        selected = cmds.ls(selection=True, long=True) or []
+        if not selected:
+            cmds.scrollField(self.output, edit=True,
+                             text="Select nodes, then press Add selected.")
+            return
+        names = self._read_names(field)
+        for node in selected:
+            if node not in names:
+                names.append(node)
+        cmds.textFieldButtonGrp(field, edit=True, text="; ".join(names))
+        self.refresh()
+
+    def set_switch_selection(self):
+        selected = cmds.ls(selection=True, long=True) or []
+        if len(selected) != 1:
+            cmds.scrollField(self.output, edit=True,
+                             text="Select exactly one multiplier node.")
+            return
+        cmds.textFieldButtonGrp(self.switch_field, edit=True, text=selected[0])
+        self.refresh_multiplier()
+        self.refresh()
 
     def refresh(self):
-        for child in cmds.columnLayout(self.body, q=True, childArray=True) or []:
+        for child in cmds.columnLayout(self.body, query=True, childArray=True) or []:
             cmds.deleteUI(child)
         self.rows = []
         try:
-            follow, switch, pairs = discover()
-            self.nodes = (follow, switch)
-            axis = cmds.optionMenu(self.axis_menu, query=True, value=True)
-            if not self.factors_loaded:
-                for name, field in (("F_Translate_X", self.translate_factor),
-                                    ("FRotateZ", self.rotate_factor)):
-                    value = (cmds.getAttr(_plug(switch, name))
-                             if _has_attr(switch, name) else 1.0)
-                    cmds.floatFieldGrp(field, edit=True, value1=value)
-                self.factors_loaded = True
-            cmds.setParent(self.body)
-            missing_factors = [name for name in ("F_Translate_X", "FRotateZ")
-                               if not _has_attr(switch, name)]
-            factor_note = ("Missing switch attributes will be created on Build: " + ", ".join(missing_factors)
-                           if missing_factors else "Zero multiplier disables its contribution.")
-            cmds.text(label=factor_note + " Duplicate joint targets after the first are skipped.", align="left")
-            match_limits = cmds.checkBox(self.match_controller_limits, query=True, value=True)
-            controller_multiplier = cmds.floatFieldGrp(
-                self.translate_factor, query=True, value1=True)
-            used_targets = set()
-            for offset, joint in pairs:
+            _, switch, pairs = self.discover()
+            source_axis = self._axis(self.source_axis_menu)
+            destination_axis = self._axis(self.destination_axis_menu)
+            multiplier_attr = _multiplier_name(source_axis)
+            cmds.textFieldGrp(self.multiplier_attr_field, edit=True, text=multiplier_attr)
+            if not _has_attr(switch, multiplier_attr):
                 cmds.setParent(self.body)
+                cmds.text(label="Missing attribute will be created on Build: " + multiplier_attr,
+                          align="left")
+            used_joints = set()
+            for offset, control, joint in pairs:
+                duplicate = bool(joint and joint in used_joints)
+                if joint:
+                    used_joints.add(joint)
                 if not joint:
                     status = "NO UNIQUE JOINT MATCH"
-                    duplicate = False
+                elif not control:
+                    status = "NO UNIQUE CTL UNDER OFFSET"
+                elif duplicate:
+                    status = "DUPLICATE JOINT; skipped"
                 else:
-                    duplicate = joint in used_targets
-                    used_targets.add(joint)
-                    destination = _plug(joint, "rotate" + axis)
-                    limits, enabled = _axis_limits(joint, axis)
-                    direction = _translate_direction(joint, axis)
-                    if duplicate:
-                        status = "DUPLICATE TARGET; skipped"
-                    elif _is_configured(offset, switch, joint, axis):
-                        status = "rotate{} matches; skip".format(axis)
+                    destination = _plug(joint, "rotate" + destination_axis)
+                    if _is_configured(control, switch, joint, source_axis, destination_axis):
+                        status = "configured; skip"
                     elif _source(destination):
-                        status = "rotate{} has another input; replace".format(axis)
+                        status = "joint rotate input exists; replace"
                     else:
-                        status = "rotate{} ready".format(axis)
-                    if not duplicate:
-                        status += " | TX direction {:+.0f}".format(direction)
-                        if all(enabled) and abs(limits[1] - limits[0]) < 1e-8:
-                            status += " | rotation range is fixed; cannot move"
-                        if match_limits:
-                            mapped = _mapped_translate_limits(joint, axis, controller_multiplier)
-                            if mapped is None:
-                                status += " | controller TX limit unavailable: multiplier is zero"
-                            else:
-                                status += " | controller TX range {:.1f} to {:.1f}".format(*mapped[0])
-                cmds.text(label="{}  →  {}  |  {}".format(_leaf(offset), _leaf(joint) if joint else "?", status), align="left")
-                row = {"offset": offset, "joint": joint, "unlock": None,
-                       "disable_limits": None, "duplicate": duplicate}
-                if joint and not duplicate:
+                        status = "ready"
+                cmds.setParent(self.body)
+                cmds.text(label="{} [{}].rotate{} × {} → {}.rotate{} | {}".format(
+                    _leaf(offset), _leaf(control) if control else "NO CTL", source_axis,
+                    multiplier_attr, _leaf(joint) if joint else "NO JOINT",
+                    destination_axis, status), align="left")
+                row = {"offset": offset, "control": control, "joint": joint,
+                       "unlock": None}
+                if control and joint and not duplicate:
+                    destination = _plug(joint, "rotate" + destination_axis)
                     locked = cmds.getAttr(destination, lock=True)
                     row["unlock"] = cmds.checkBox(
-                        label="Unlock selected destination {} (currently {})".format(
+                        label="Unlock {} (currently {})".format(
                             destination, "locked" if locked else "unlocked"),
                         value=False, enable=locked)
-                    if any(enabled):
-                        row["disable_limits"] = cmds.checkBox(
-                            label="Disable rotate{} limits ({:.1f}° to {:.1f}°)".format(
-                                axis, limits[0], limits[1]), value=False)
-                    elif abs(limits[1] - limits[0]) < 1e-8:
-                        cmds.text(label="WARNING: rotate{} range is fixed at {:.1f}°".format(
-                            axis, limits[0]), align="left")
                 self.rows.append(row)
         except Exception as exc:
             cmds.setParent(self.body)
-            cmds.text(label="PREVIEW ERROR after {} rows: {}".format(len(self.rows), exc), align="left")
+            cmds.text(label="PREVIEW ERROR: {}".format(exc), align="left")
 
     def build(self):
         try:
-            # Re-discover immediately so a stale preview cannot alter a changed scene.
-            _, switch, pairs = discover()
-            axis = cmds.optionMenu(self.axis_menu, query=True, value=True)
-            if len(pairs) != len(self.rows):
-                preview_count = len(self.rows)
+            _, switch, pairs = self.discover()
+            source_axis = self._axis(self.source_axis_menu)
+            destination_axis = self._axis(self.destination_axis_menu)
+            multiplier_attr = _multiplier_name(source_axis)
+            multiplier_value = cmds.floatFieldGrp(self.multiplier, query=True, value1=True)
+            preview_pairs = [(row["offset"], row["control"], row["joint"])
+                             for row in self.rows]
+            if pairs != preview_pairs:
                 self.refresh()
-                raise RuntimeError("Preview had {} rows but the scene has {} offsets. Preview refreshed; press Build again.".format(
-                    preview_count, len(pairs)))
-            factor_updates = (
-                ("F_Translate_X", cmds.floatFieldGrp(self.translate_factor, query=True, value1=True)),
-                ("FRotateZ", cmds.floatFieldGrp(self.rotate_factor, query=True, value1=True)),
-            )
-            for name, value in factor_updates:
-                if _has_attr(switch, name):
-                    plug = _plug(switch, name)
-                    current = cmds.getAttr(plug)
-                    if abs(current - value) > 1e-8 and (cmds.getAttr(plug, lock=True)
-                            or cmds.listConnections(plug, source=True, destination=False)):
-                        raise RuntimeError("Multiplier is locked or driven: " + plug)
-                elif (cmds.referenceQuery(switch, isNodeReferenced=True)
-                      or cmds.lockNode(switch, query=True, lock=True)[0]):
-                    raise RuntimeError("Cannot add missing multiplier to referenced or locked switch: " + name)
-            valid_pairs = []
-            skipped_unmatched = []
-            skipped_duplicates = []
-            used_targets = set()
-            for (offset, joint), row in zip(pairs, self.rows):
-                if not joint:
-                    skipped_unmatched.append(offset)
-                    continue
-                if joint in used_targets:
-                    skipped_duplicates.append(offset)
-                    continue
-                used_targets.add(joint)
-                valid_pairs.append((offset, joint, row))
-            if not valid_pairs:
-                raise RuntimeError("No uniquely matched offset-to-joint pairs are available.")
-            work = [(offset, joint, row) for offset, joint, row in valid_pairs
-                    if not _is_configured(offset, switch, joint, axis)]
-            unlock_selected = {
-                joint: bool(row["unlock"] and cmds.checkBox(row["unlock"], query=True, value=True))
-                for _, joint, row in valid_pairs
-            }
-            limits_selected = {
-                joint: bool(row["disable_limits"] and
-                            cmds.checkBox(row["disable_limits"], query=True, value=True))
-                for _, joint, row in valid_pairs
-            }
-            match_controller_limits = cmds.checkBox(
-                self.match_controller_limits, query=True, value=True)
-            blocked = ["locked destination " + joint + ".rotate" + axis
-                       for _, joint, _ in work if cmds.getAttr(_plug(joint, "rotate" + axis), lock=True)
-                       and not unlock_selected.get(joint, False)]
+                raise RuntimeError("Preview pairs changed; review the list and Build again.")
+
+            if _has_attr(switch, multiplier_attr):
+                multiplier_plug = _plug(switch, multiplier_attr)
+                current = cmds.getAttr(multiplier_plug)
+                if abs(current - multiplier_value) > 1e-8 and (
+                        cmds.getAttr(multiplier_plug, lock=True)
+                        or cmds.listConnections(multiplier_plug, source=True,
+                                                destination=False)):
+                    raise RuntimeError("Multiplier is locked or driven: " + multiplier_plug)
+            elif (cmds.referenceQuery(switch, isNodeReferenced=True)
+                  or cmds.lockNode(switch, query=True, lock=True)[0]):
+                raise RuntimeError("Cannot add attribute to referenced or locked switch: "
+                                   + multiplier_attr)
+
+            valid = []
+            unmatched = []
+            duplicates = []
+            used = set()
+            for (offset, control, joint), row in zip(pairs, self.rows):
+                if not joint or not control:
+                    unmatched.append(offset)
+                elif joint in used:
+                    duplicates.append(offset)
+                else:
+                    used.add(joint)
+                    valid.append((offset, control, joint, row))
+            if not valid:
+                raise RuntimeError("No uniquely matched ctl/jnt pairs are available.")
+
+            work = [(offset, control, joint, row)
+                    for offset, control, joint, row in valid
+                    if not _is_configured(control, switch, joint, source_axis,
+                                          destination_axis)]
+            unlock = {joint: bool(row["unlock"] and
+                                  cmds.checkBox(row["unlock"], query=True, value=True))
+                      for _, _, joint, row in valid}
+            blocked = [joint + ".rotate" + destination_axis
+                       for _, _, joint, _ in work
+                       if cmds.getAttr(_plug(joint, "rotate" + destination_axis), lock=True)
+                       and not unlock.get(joint, False)]
             if blocked:
-                raise RuntimeError("Cannot build:\n" + "\n".join(blocked))
-            replaced = [joint + ".rotate" + axis for _, joint, _ in work
-                        if _source(_plug(joint, "rotate" + axis))]
-            fixed_limits = [joint + ".rotate" + axis
-                            for _, joint, _ in valid_pairs
-                            if all(_axis_limits(joint, axis)[1])
-                            and abs(_axis_limits(joint, axis)[0][1] - _axis_limits(joint, axis)[0][0]) < 1e-8
-                            and not limits_selected.get(joint)]
-            controller_limit_plan = []
-            skipped_controller_limits = []
-            if match_controller_limits:
-                multiplier = dict(factor_updates)["F_Translate_X"]
-                for offset, joint, _ in valid_pairs:
-                    current_enable = _axis_limits(joint, axis)[1]
-                    effective_enable = ((False, False) if limits_selected.get(joint)
-                                        else current_enable)
-                    mapped = _mapped_translate_limits(
-                        joint, axis, multiplier, enabled_override=effective_enable)
-                    if mapped is None:
-                        skipped_controller_limits.append(_plug(offset, "translateX"))
-                        continue
-                    if (cmds.referenceQuery(offset, isNodeReferenced=True)
-                            or cmds.lockNode(offset, query=True, lock=True)[0]):
-                        raise RuntimeError("Cannot apply controller limits to referenced or locked offset: " + offset)
-                    controller_limit_plan.append((offset, joint, mapped))
-            cmds.undoInfo(openChunk=True, chunkName="BuildFingerFollowGraph")
+                raise RuntimeError("Locked joint rotate destinations need Unlock checked:\n"
+                                   + "\n".join(blocked))
+
+            match_positions = cmds.checkBox(self.match_position, query=True, value=True)
+            if match_positions:
+                for _, control, _, _ in valid:
+                    blocked_translate = []
+                    for axis in "XYZ":
+                        plug = _plug(control, "translate" + axis)
+                        if cmds.getAttr(plug, lock=True) or cmds.listConnections(
+                                plug, source=True, destination=False):
+                            blocked_translate.append(plug)
+                    if blocked_translate:
+                        raise RuntimeError("Cannot match ctl position; translate channels are locked/driven:\n"
+                                           + "\n".join(blocked_translate))
+
+            replaced = [joint + ".rotate" + destination_axis
+                        for _, _, joint, _ in work
+                        if _source(_plug(joint, "rotate" + destination_axis))]
+            removed_old = []
+            cmds.undoInfo(openChunk=True, chunkName="BuildFingerControlRotateGraph")
             try:
-                for _, joint, _ in valid_pairs:
-                    if limits_selected.get(joint):
-                        cmds.transformLimits(joint, edit=True,
-                                             **{"enableRotation" + axis: (False, False)})
-                for offset, _, mapped in controller_limit_plan:
-                    limits, enabled, _ = mapped
-                    cmds.transformLimits(offset, edit=True,
-                                         translationX=limits,
-                                         enableTranslationX=enabled)
-                for name, value in factor_updates:
-                    if not _has_attr(switch, name):
-                        switch_node = _plug(switch, "message").rsplit(".", 1)[0]
-                        cmds.addAttr(switch_node, longName=name, attributeType="double", defaultValue=1.0)
-                    plug = _plug(switch, name)
-                    cmds.setAttr(plug, channelBox=True)
-                    if abs(cmds.getAttr(plug) - value) > 1e-8:
-                        cmds.setAttr(plug, value)
-                for offset, joint, row in work:
-                    destination = _plug(joint, "rotate" + axis)
-                    if cmds.getAttr(destination, lock=True) and unlock_selected.get(joint, False):
+                if not _has_attr(switch, multiplier_attr):
+                    switch_node = _plug(switch, "message").rsplit(".", 1)[0]
+                    cmds.addAttr(switch_node, longName=multiplier_attr,
+                                 attributeType="double", defaultValue=1.0)
+                multiplier_plug = _plug(switch, multiplier_attr)
+                cmds.setAttr(multiplier_plug, channelBox=True)
+                if abs(cmds.getAttr(multiplier_plug) - multiplier_value) > 1e-8:
+                    cmds.setAttr(multiplier_plug, multiplier_value)
+
+                for _, _, joint, _ in valid:
+                    for axis in "XYZ":
+                        plug = _plug(joint, "translate" + axis)
+                        direct = _source(plug)
+                        upstream = _upstream_source(plug)
+                        if not _is_old_follow_graph(upstream):
+                            continue
+                        old_node = upstream.rsplit(".", 1)[0]
+                        if direct:
+                            cmds.disconnectAttr(direct, plug)
+                        removed_old.append(plug)
+                        if not (cmds.listConnections(old_node, source=False,
+                                                     destination=True, plugs=True) or []):
+                            cmds.delete(old_node)
+
+                if match_positions:
+                    for _, control, joint, _ in valid:
+                        cmds.matchTransform(control, joint, position=True,
+                                            rotation=False, scale=False)
+
+                for _, control, joint, row in work:
+                    destination = _plug(joint, "rotate" + destination_axis)
+                    if cmds.getAttr(destination, lock=True) and unlock.get(joint, False):
                         cmds.setAttr(destination, lock=False)
-                    old_source = _source(destination)
-                    if old_source:
-                        cmds.disconnectAttr(old_source, destination)
-                    stem = re.sub(r"[^A-Za-z0-9_]", "_", _leaf(offset))
-                    tx = cmds.createNode("multiplyDivide", name=stem + "_translateX_md")
-                    tx_direction = cmds.createNode("multiplyDivide", name=stem + "_translateX_direction_md")
-                    rz = cmds.createNode("multiplyDivide", name=stem + "_rotateZ_md")
-                    summation = cmds.createNode("plusMinusAverage", name=stem + "_rotate_sum")
-                    cmds.connectAttr(_plug(offset, "translateX"), tx + ".input1X")
-                    cmds.connectAttr(_plug(switch, "F_Translate_X"), tx + ".input2X")
-                    cmds.connectAttr(tx + ".outputX", tx_direction + ".input1X")
-                    cmds.setAttr(tx_direction + ".input2X", _translate_direction(joint, axis))
-                    cmds.connectAttr(_plug(offset, "rotateZ"), rz + ".input1Y")
-                    cmds.connectAttr(_plug(switch, "FRotateZ"), rz + ".input2Y")
-                    cmds.connectAttr(tx_direction + ".outputX", summation + ".input1D[0]")
-                    cmds.connectAttr(rz + ".outputY", summation + ".input1D[1]")
-                    cmds.connectAttr(summation + ".output1D", destination)
-                if cmds.checkBox(self.lock_others, query=True, value=True):
-                    for _, joint, _ in valid_pairs:
-                        for other_axis in ("X", "Y", "Z"):
-                            if other_axis != axis:
-                                cmds.setAttr(_plug(joint, "rotate" + other_axis), lock=True)
+                    old = _source(destination)
+                    if old:
+                        cmds.disconnectAttr(old, destination)
+                    multiply = cmds.createNode(
+                        "multiplyDivide", name="{}_ctl_rotate{}_to_joint_rotate{}_md".format(
+                            _leaf(control), source_axis, destination_axis))
+                    cmds.connectAttr(_plug(control, "rotate" + source_axis),
+                                     multiply + ".input1X")
+                    cmds.connectAttr(multiplier_plug, multiply + ".input2X")
+                    cmds.connectAttr(multiply + ".outputX", destination)
             except Exception:
                 cmds.undoInfo(closeChunk=True)
                 cmds.undo()
                 raise
             else:
                 cmds.undoInfo(closeChunk=True)
-            skipped = len(valid_pairs) - len(work)
-            cmds.scrollField(self.output, e=True, text="rotate{}: built/replaced {} graphs; skipped {} correct graphs, {} unmatched, {} duplicate targets. Replaced: {}. Other axes {}. Undo once to revert.".format(
-                axis, len(work), skipped, len(skipped_unmatched), len(skipped_duplicates),
-                ", ".join(replaced) if replaced else "none",
-                "locked" if cmds.checkBox(self.lock_others, query=True, value=True) else "left unchanged"))
-            if fixed_limits:
-                cmds.scrollField(self.output, edit=True, text=cmds.scrollField(self.output, query=True, text=True)
-                    + "\nNo motion: fixed rotation limits remain on " + ", ".join(fixed_limits))
-            if controller_limit_plan:
-                cmds.scrollField(self.output, edit=True, text=cmds.scrollField(self.output, query=True, text=True)
-                    + "\nApplied matching translateX limits to {} controller offsets.".format(
-                        len(controller_limit_plan)))
-            if skipped_controller_limits:
-                cmds.scrollField(self.output, edit=True, text=cmds.scrollField(self.output, query=True, text=True)
-                    + "\nSkipped controller limits because F_Translate_X is zero: "
-                    + ", ".join(skipped_controller_limits))
+
+            cmds.scrollField(self.output, edit=True, text=(
+                "ctl world position matched to jnt; ctl.rotate{} × {} → jnt.rotate{}: "
+                "built/replaced {} graphs; removed {} old joint-translate graphs; "
+                "skipped {} configured, {} unmatched, {} duplicate joints."
+            ).format(source_axis, multiplier_attr, destination_axis, len(work),
+                     len(removed_old), len(valid) - len(work), len(unmatched),
+                     len(duplicates)))
         except Exception as exc:
-            cmds.scrollField(self.output, e=True, text="BUILD STOPPED\n" + str(exc))
+            cmds.scrollField(self.output, edit=True, text="BUILD STOPPED\n" + str(exc))
 
 
 def show_dialog():
