@@ -11,7 +11,7 @@ import re
 import maya.cmds as cmds
 
 WINDOW = "mcaFingerFollowGraphDialog"
-FOLLOW = "l_wrist_ctlFollow"
+FOLLOW = "L_wrist_env_ctrl"
 SWITCH = "l_arm_IK_FK_switch"
 
 
