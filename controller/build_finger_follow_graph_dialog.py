@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Maya 2024: preview, unlock selected plugs, and build a finger-follow graph.
+"""Maya 2024/2027: preview, unlock selected plugs, and build a finger-follow graph.
 
 Finds *_offset transforms below l_wrist_ctlFollow and matches them to joints
 by normalized leaf name. Each offset channel is multiplied by a switch value;

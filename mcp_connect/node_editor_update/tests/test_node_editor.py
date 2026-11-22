@@ -34,12 +34,12 @@ def test_document_parser_preserves_cells_and_removes_scripts():
 
 
 def test_document_search_paging_and_source(monkeypatch):
-    monkeypatch.setattr(n, 'document_lines', lambda url: ['Pin node', 'Other', 'Unpin node'])
+    monkeypatch.setattr(n, 'document_lines', lambda url, base: ['Pin node', 'Other', 'Unpin node'])
     result = n.documentation({'search': 'pin', 'limit': 1})
     assert result['total'] == 2
     assert result['next_offset'] == 1
     assert result['items'][0]['line'] == 1
-    assert '/2024/ENU/' in result['source']
+    assert '/2027/ENU/' in result['source']
 
 
 def test_document_path_traversal_rejected():

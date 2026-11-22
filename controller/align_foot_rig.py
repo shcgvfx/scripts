@@ -1,4 +1,4 @@
-# Maya 2024: run this file to open a preview/apply dialog.
+# Maya 2024/2027: run this file to open a preview/apply dialog.
 """Align an existing reverse foot without changing its hierarchy or wiring.
 
 Pivot = (ball.x, 0, ball.z); Heel = (ankle.x, 0, ankle.z).

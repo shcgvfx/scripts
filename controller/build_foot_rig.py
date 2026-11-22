@@ -1,4 +1,4 @@
-# Maya 2024: run this file to open the builder. Keep all three asset files together.
+# Maya 2024/2027: run this file to open the builder. Keep all three asset files together.
 """Build the captured foot rig on a bare left or right five-joint leg chain.
 
 Imports foot_rig_template.ma into a new namespace, preserving curve shapes,

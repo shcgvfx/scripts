@@ -1,4 +1,4 @@
-"""Run with Maya 2024 mayapy; creates synthetic joints in a standalone scene."""
+"""Run with Maya 2024 or 2027 mayapy; creates synthetic joints in a standalone scene."""
 import importlib.util
 import json
 from pathlib import Path

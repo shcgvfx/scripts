@@ -50,15 +50,9 @@ import maya.OpenMayaUI as omui
 import tempfile, os, base64 as _b64
 
 try:
-    from maya import cmds as _maya_cmds
-    _maya_major_version = int(_maya_cmds.about(majorVersion=True))
-except Exception:
-    _maya_major_version = 2025
-
-if _maya_major_version >= 2025:
     from PySide6 import QtWidgets
     import shiboken6 as shiboken
-else:
+except ImportError:
     from PySide2 import QtWidgets
     import shiboken2 as shiboken
 

@@ -1,4 +1,4 @@
-"""Run with Maya 2024 mayapy. Never opens or saves the interactive Maya scene."""
+"""Run with Maya 2024 or 2027 mayapy. Never opens or saves the interactive Maya scene."""
 import argparse
 import collections
 import datetime
@@ -52,8 +52,9 @@ def main():
         report['requirements'] = [{'plugin': m[0], 'version': m[1]} for m in re.findall(r'^requires\b[^;]*?"([^"\r\n]+)"\s+"([^"\r\n]+)"\s*;', header, re.M)]
         version = re.search(r'^requires\s+maya\s+"([^"]+)"', header, re.M)
         report['file_maya_version'] = version.group(1) if version else None
-        if version and version.group(1) != '2024':
-            finding('file', 'warning', 'File Maya version differs from 2024', version=version.group(1))
+        supported_versions = {'2024', '2027'}
+        if version and version.group(1).split('.', 1)[0] not in supported_versions:
+            finding('file', 'warning', 'File Maya version is outside supported versions 2024/2027', version=version.group(1))
         finding('file', 'pass', 'Readable Maya ASCII file', bytes=len(raw))
         import maya.standalone
         maya.standalone.initialize(name='python')
@@ -62,8 +63,8 @@ def main():
         import maya.api.OpenMaya as om
         from checks.scene_checks import CHECKS
         report['maya_version'] = cmds.about(version=True)
-        if report['maya_version'] != '2024':
-            finding('runtime', 'warning', 'Expected Maya 2024', actual=report['maya_version'])
+        if str(report['maya_version']).split('.', 1)[0] not in supported_versions:
+            finding('runtime', 'warning', 'Expected Maya 2024 or 2027', actual=report['maya_version'])
         def message(text, kind, *_):
             if kind in (om.MCommandMessage.kWarning, om.MCommandMessage.kError):
                 report['messages'].append({'kind': 'error' if kind == om.MCommandMessage.kError else 'warning', 'text': text})

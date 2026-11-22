@@ -1,4 +1,4 @@
-"""Maya 2024 mayapy integration checks using generated, unnamed scene nodes."""
+"""Maya 2024/2027 mayapy integration checks using generated, unnamed scene nodes."""
 import importlib.util
 import json
 from pathlib import Path

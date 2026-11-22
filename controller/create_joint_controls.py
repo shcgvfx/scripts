@@ -38,6 +38,7 @@ def _preset_path(filename):
     candidates = [
         user_app_dir / "scripts" / "curveRecreator" / "Curves" / filename,
         user_app_dir / "2024" / "scripts" / "curveRecreator" / "Curves" / filename,
+        user_app_dir / "2027" / "scripts" / "curveRecreator" / "Curves" / filename,
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -243,7 +244,7 @@ def create_joint_controls(
 
 
 def show_dialog():
-    """Show the Maya 2024 dialog for controller creation options."""
+    """Show the Maya 2024/2027 dialog for controller creation options."""
     if cmds.window(WINDOW_NAME, exists=True):
         cmds.deleteUI(WINDOW_NAME)
 

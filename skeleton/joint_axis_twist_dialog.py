@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Maya 2024: single joint-list Input, automatic chain matching and local twist.
+"""Maya 2024/2027: single joint-list Input, automatic chain matching and local twist.
 
 Execute this file or call show_dialog(). Uses strict
 unbound-skeleton preflight. Writes rotate, preserves jointOrient/rotateOrder,

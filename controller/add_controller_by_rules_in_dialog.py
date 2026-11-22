@@ -1,5 +1,5 @@
 # 설명: 조인트 이름 패턴에 따라 원형 컨트롤러의 축·반지름·이동 거리를 지정하는 창입니다.
-# 사용: Maya 2024 Python 탭에서 전체 실행합니다. import만 해도 창이 열립니다.
+# 사용: Maya 2024 또는 2027 Python 탭에서 전체 실행합니다. import만 해도 창이 열립니다.
 # 조인트 선택 -> Add rule 또는 Load rules -> Preview -> Create controllers 순서로 사용합니다.
 # Radius는 양수 반지름, Include descendant joints는 하위 조인트 포함 옵션입니다.
 # 패턴은 대소문자와 네임스페이스를 무시하며 위에서 처음 일치한 규칙만 적용합니다.
@@ -9,7 +9,7 @@
 # 기존 이름은 건너뜁니다. 컨트롤러 그룹만 만들며 조인트 제약·컨트롤러 계층 연결은 별도입니다.
 # Undo를 켜세요. 생성 실패 시 해당 작업은 복원되며 성공 시 Ctrl+Z로 취소합니다.
 
-"""Maya 2024: run this file in a Python tab to open the controller dialog.
+"""Maya 2024/2027: run this file in a Python tab to open the controller dialog.
 
 Patterns use shell wildcards (*, ?, [abc]), ignoring case and namespaces.
 The first matching row wins. Distances use current Maya scene units.
@@ -33,7 +33,7 @@ class ControllerRulesDialog:
         if cmds.window(WINDOW, exists=True):
             cmds.deleteUI(WINDOW)
         self.window = cmds.window(
-            WINDOW, title="Controller Rules - Maya 2024", widthHeight=(820, 550)
+            WINDOW, title="Controller Rules - Maya 2024/2027", widthHeight=(820, 550)
         )
         main = cmds.columnLayout(adjustableColumn=True, rowSpacing=8)
         cmds.text(label="Select joints, then Preview or Create. First matching rule wins.", align="left")

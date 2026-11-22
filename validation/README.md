@@ -1,10 +1,11 @@
-# Maya 2024 씬 검증
+# Maya 2024/2027 씬 검증
 
-Maya 2024의 `mayapy.exe`로 실행하는 `.ma` 파일 정적 검사 도구입니다.
+Maya 2024 또는 2027의 해당 `mayapy.exe`로 실행하는 `.ma` 파일 정적 검사 도구입니다.
 현재 열려 있는 Maya에 연결하지 않으며, 입력 파일을 저장하거나 자동 수정하지 않습니다.
 
 ```powershell
-& 'C:\Program Files\Autodesk\Maya2024\bin\mayapy.exe' .\validation\validate_scene.py 'D:\project\scenes\asset.ma' --project 'D:\project'
+& 'C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe' .\validation\validate_scene.py 'D:\project\scenes\asset.ma' --project 'D:\project'
+# Maya 2024에서도 해당 설치 경로의 mayapy.exe를 사용합니다.
 ```
 
 `--project`는 선택 사항입니다. 생략하면 씬 상위 폴더에서 `workspace.mel`을 찾습니다.
@@ -53,12 +54,13 @@ cacheFile의 실제 데이터 조각까지 검사하지 않습니다. 경로 패
 검사 확장은 `checks/scene_checks.py`의 `CHECKS` 목록에 함수를 등록합니다.
 검사 코드는 씬을 변경하지 않고 `finding(area, status, message, **details)`로 결과를 기록해야 합니다.
 
-통합 테스트: `mayapy.exe validation/test_validation.py`.
+통합 테스트: Maya 2024 또는 2027 `mayapy.exe validation/test_validation.py`.
 임시 씬으로 네임스페이스 메시·스킨, 누락 텍스처, 0 스케일, 중복 이름,
 범위 밖 키 탐지와 원본 보존, 존재하지 않는 입력의 오류 보고서를 확인합니다.
 
 ## 기준 문서
 
-- [Maya 2024 file](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/file.html)
-- [Maya 2024 polyInfo](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/polyInfo.html)
-- [Maya 2024 MFnSkinCluster](https://help.autodesk.com/cloudhelp/2024/ENU/MAYA-API-REF/py_ref/class_open_maya_anim_1_1_m_fn_skin_cluster.html)
+- [Maya 2024 Python commands](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/index.html)
+- [Maya 2027 Python commands](https://help.autodesk.com/cloudhelp/2027/ENU/Maya-Tech-Docs/CommandsPython/index.html)
+- [Maya 2024 Python API 2.0](https://help.autodesk.com/cloudhelp/2024/ENU/MAYA-API-REF/py_ref/index.html)
+- [Maya 2027 Python API 2.0](https://help.autodesk.com/cloudhelp/2027/ENU/MAYA-API-REF/py_ref/index.html)

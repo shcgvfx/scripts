@@ -1,4 +1,4 @@
-"""Run with Maya 2024 mayapy; uses disposable standalone scenes only."""
+"""Run with Maya 2024 or 2027 mayapy; uses disposable standalone scenes only."""
 import json
 import runpy
 from pathlib import Path

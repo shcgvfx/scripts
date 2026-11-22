@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Maya 2024: bend multiple +X-aimed joint chains with both endpoints fixed.
+"""Maya 2024/2027: bend multiple +X-aimed joint chains with both endpoints fixed.
 
 Execute to open. Select each finger's base joint (or all its joints), then Load.
 Default angle/axis apply to every chain unless its override checkbox is enabled.

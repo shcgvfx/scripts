@@ -1,4 +1,4 @@
-"""Run with Maya 2024 mayapy. Uses only a fresh standalone scene."""
+"""Run with Maya 2024 or 2027 mayapy. Uses only a fresh standalone scene."""
 import importlib.util
 import json
 import math

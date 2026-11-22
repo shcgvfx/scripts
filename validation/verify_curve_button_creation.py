@@ -8,8 +8,12 @@ import maya.standalone
 maya.standalone.initialize(name='python')
 import maya
 from maya import cmds as real_cmds
-from PySide2.QtWidgets import QApplication, QMainWindow
-import shiboken2
+try:
+    from PySide6.QtWidgets import QApplication, QMainWindow
+    import shiboken6 as shiboken
+except ImportError:
+    from PySide2.QtWidgets import QApplication, QMainWindow
+    import shiboken2 as shiboken
 
 
 class Commands:
@@ -32,7 +36,7 @@ namespace = {'__file__': str(Path.home() / 'Documents/maya/scripts/curveRecreato
 original_cmds, original_ui = maya.cmds, maya.OpenMayaUI if hasattr(maya, 'OpenMayaUI') else None
 maya.cmds = Commands()
 maya.OpenMayaUI = types.SimpleNamespace(MQtUtil=types.SimpleNamespace(
-    fullName=lambda ptr: 'testLayout', mainWindow=lambda: shiboken2.getCppPointer(parent)[0]))
+    fullName=lambda ptr: 'testLayout', mainWindow=lambda: shiboken.getCppPointer(parent)[0]))
 source = Path(__file__).resolve().parents[1] / 'controller/curveRecreator_py3/curveRecreator.py'
 exec(compile(source.read_text(encoding='utf-8'), str(source), 'exec'), namespace)
 window = namespace['StartUI']()

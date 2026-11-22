@@ -1,4 +1,4 @@
-"""Maya 2024 standalone: Ball-frame alignment and RotationControl geometry."""
+"""Maya 2024/2027 standalone: Ball-frame alignment and RotationControl geometry."""
 import importlib.util
 import json
 import math

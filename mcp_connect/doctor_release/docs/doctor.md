@@ -34,7 +34,7 @@ failure evidence. Reports may include local paths, scene node names and a
 process command line; keep them local unless reviewed. They exclude image
 base64, MCA output text and server environment variables. Results are gitignored.
 File hashes and modification times for the configuration/client and the
-expected Maya 2024 startup sources are retained. A bounded startup-log tail
+expected Maya 2024 and 2027 startup sources are retained. A bounded startup-log tail
 is inspected for known error signatures; only counts are retained, not its
 text. Paths are expected installation locations, not proof of which module
 the running Maya imported. Changes and timestamps alone do not establish cause.

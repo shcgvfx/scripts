@@ -18,13 +18,17 @@ def restore(result_path, token):
 
     try:
         import maya.cmds as cmds
-        from PySide2.QtCore import QTimer
-        from PySide2.QtWidgets import QApplication
+        try:
+            from PySide6.QtCore import QTimer
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            from PySide2.QtCore import QTimer
+            from PySide2.QtWidgets import QApplication
         from mca_core import editor_api_server as server
         from mca_core.editor_api import get_api
 
         if cmds.about(batch=True):
-            raise RuntimeError('Recovery must run in interactive Maya 2024.')
+            raise RuntimeError('Recovery must run in interactive Maya 2024 or 2027.')
         if get_api() is None:
             from mca_maya.maya_window import show_mca_editor
             show_mca_editor()

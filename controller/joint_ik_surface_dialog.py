@@ -1,4 +1,4 @@
-"""Maya 2024. Select start/end joints, then run this file in a Python tab.
+"""Maya 2024/2027. Select start/end joints, then run this file in a Python tab.
 
 Surface is a creation-time snapshot. Distance is measured from the chosen
 interior joint, along (polygon area centroid -> joint), in scene units.

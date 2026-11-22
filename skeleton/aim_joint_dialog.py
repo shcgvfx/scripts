@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Maya 2024: execute this Python file to open the joint aim dialog.
+"""Maya 2024/2027: execute this Python file to open the joint aim dialog.
 
 Select the joints to orient (not the whole hierarchy unless desired).
 The selected Aim axis aims at the unique selected child, or the average of immediate children

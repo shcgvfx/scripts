@@ -1,4 +1,4 @@
-"""Run in Maya 2024 Python to restore MCA's existing localhost API.
+"""Run in Maya 2024 or 2027 Python to restore MCA's existing localhost API.
 
 Does not change the scene, selection, editor tabs, or installed files.
 """
@@ -7,8 +7,12 @@ import os
 from pathlib import Path
 
 import maya.cmds as cmds
-from PySide2.QtCore import QTimer
-from PySide2.QtWidgets import QApplication
+try:
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+except ImportError:
+    from PySide2.QtCore import QTimer
+    from PySide2.QtWidgets import QApplication
 import mca_core.editor_api_server as server
 
 

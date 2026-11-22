@@ -157,9 +157,14 @@ def startup_evidence(discovery_path, config_path):
         'doctor': Path(__file__),
     }
     if sys.platform == 'win32':
-        scripts = Path(os.environ.get('MAYA_APP_DIR', str(Path.home() / 'Documents/maya'))) / '2024/scripts'
-        sources.update(api_server=scripts / 'mca_core/editor_api_server.py',
-                       editor_panel=scripts / 'mca_qt/editor_panel.py', user_setup=scripts / 'userSetup.py')
+        maya_app_dir = Path(os.environ.get('MAYA_APP_DIR', str(Path.home() / 'Documents/maya')))
+        maya_root = maya_app_dir.parent if maya_app_dir.name in {'2024', '2027'} else maya_app_dir
+        for version in ('2024', '2027'):
+            version_root = maya_root / version
+            scripts = version_root / 'scripts'
+            sources['maya_{}_api_server'.format(version)] = scripts / 'mca_core/editor_api_server.py'
+            sources['maya_{}_editor_panel'.format(version)] = scripts / 'mca_qt/editor_panel.py'
+            sources['maya_{}_user_setup'.format(version)] = scripts / 'userSetup.py'
     files = {}
     for key, path in sources.items():
         try:

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Run in Maya 2024 to inspect every discovered finger-follow connection."""
+"""Run in Maya 2024 or 2027 to inspect every discovered finger-follow connection."""
 import json
 
 import maya.cmds as cmds

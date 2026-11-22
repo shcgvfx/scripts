@@ -5,8 +5,12 @@ import sys
 import types
 import importlib.util
 from pathlib import Path
-from PySide2.QtWidgets import QApplication, QMainWindow
-import shiboken2
+try:
+    from PySide6.QtWidgets import QApplication, QMainWindow
+    import shiboken6 as shiboken
+except ImportError:
+    from PySide2.QtWidgets import QApplication, QMainWindow
+    import shiboken2 as shiboken
 
 class Commands:
     def about(self, **kwargs):
@@ -24,7 +28,7 @@ maya.OpenMayaUI = types.SimpleNamespace(MQtUtil=types.SimpleNamespace(fullName=l
 sys.modules['maya'] = maya
 app = QApplication.instance() or QApplication([])
 parent_window = QMainWindow()
-maya.OpenMayaUI.MQtUtil.mainWindow = lambda: shiboken2.getCppPointer(parent_window)[0]
+maya.OpenMayaUI.MQtUtil.mainWindow = lambda: shiboken.getCppPointer(parent_window)[0]
 path = Path(__file__).resolve().parents[1] / 'controller/curveRecreator_py3/curveRecreator.py'
 spec = importlib.util.spec_from_file_location('curveRecreator', str(path))
 module = importlib.util.module_from_spec(spec)

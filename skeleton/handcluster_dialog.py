@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Maya 2024 hand skeleton. Execute this file to open the dialog.
+"""Maya 2024/2027 hand skeleton. Execute this file to open the dialog.
 
 Center cluster: 21 new joints. Existing Hand Root joint: 20 new joints.
 Ratio order: tip-to-base : base-to-center; segments run base-to-tip.

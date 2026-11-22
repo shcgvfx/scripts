@@ -1,4 +1,4 @@
-﻿"""Maya 2024 standalone: signed aim axes and per-child Object Up."""
+"""Maya 2024/2027 standalone: signed aim axes and per-child Object Up."""
 import importlib.util
 from pathlib import Path
 import maya.standalone

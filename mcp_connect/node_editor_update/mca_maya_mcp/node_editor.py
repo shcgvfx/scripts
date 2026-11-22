@@ -8,12 +8,13 @@ from urllib.request import urlopen
 
 from . import editor_client
 
-BASE = 'https://help.autodesk.com/cloudhelp/2024/ENU/'
+SUPPORTED_MAYA_VERSIONS = ('2024', '2027')
+DOCS_BASE = 'https://help.autodesk.com/cloudhelp/{}/ENU/'
 SOURCES = {
-    'menus': BASE + 'Maya-Basics/files/GUID-6AA14E01-4E9D-4DD4-9ECE-49646C9A917C.htm',
-    'marking_menus': BASE + 'Maya-Basics/files/GUID-B99E6112-CECD-4F1A-8520-265C1407E904.htm',
-    'preferences': BASE + 'Maya-Customizing/files/GUID-29B4D1FC-1861-4828-8236-6E6F1F24BFD3.htm',
-    'command': BASE + 'Maya-Tech-Docs/CommandsPython/nodeEditor.html',
+    'menus': 'Maya-Basics/files/GUID-6AA14E01-4E9D-4DD4-9ECE-49646C9A917C.htm',
+    'marking_menus': 'Maya-Basics/files/GUID-B99E6112-CECD-4F1A-8520-265C1407E904.htm',
+    'preferences': 'Maya-Customizing/files/GUID-29B4D1FC-1861-4828-8236-6E6F1F24BFD3.htm',
+    'command': 'Maya-Tech-Docs/CommandsPython/nodeEditor.html',
 }
 
 
@@ -43,10 +44,10 @@ class DocumentText(HTMLParser):
 
 
 @lru_cache(maxsize=128)
-def document_lines(url):
+def document_lines(url, docs_base):
     with urlopen(url, timeout=15) as response:
-        if not response.geturl().startswith(BASE):
-            raise ValueError('Documentation redirected outside Maya 2024 ENU sources')
+        if not response.geturl().startswith(docs_base):
+            raise ValueError('Documentation redirected outside the selected Maya ENU sources')
         data = response.read(2_000_001)
         if len(data) > 2_000_000:
             raise ValueError('Documentation exceeds 2 MB limit')
@@ -70,6 +71,8 @@ def validate(p):
     for name in ('include_values', 'include_abstract'):
         if name in p and type(p[name]) is not bool:
             raise ValueError(name + ' must be a boolean')
+    if 'maya_version' in p and p['maya_version'] not in SUPPORTED_MAYA_VERSIONS:
+        raise ValueError('maya_version must be 2024 or 2027')
 
 
 def query(action, p):
@@ -88,24 +91,26 @@ def query(action, p):
 
 def documentation(p):
     validate(p)
+    maya_version = p.get('maya_version', '2027')
+    docs_base = DOCS_BASE.format(maya_version)
     source = p.get('source', 'menus')
     if source == 'node':
         node_type = p.get('node_type', '')
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', node_type):
             raise ValueError('node_type must be a Maya node type identifier')
-        url = BASE + 'Maya-Tech-Docs/Nodes/' + node_type + '.html'
+        url = docs_base + 'Maya-Tech-Docs/Nodes/' + node_type + '.html'
     elif source in SOURCES:
-        url = SOURCES[source]
+        url = docs_base + SOURCES[source]
     else:
         raise ValueError('Unknown documentation source')
     try:
-        lines = document_lines(url)
+        lines = document_lines(url, docs_base)
     except Exception as exc:
-        raise RuntimeError('Could not retrieve Maya 2024 documentation from %s: %s. Plugin nodes may have no Autodesk page.' % (url, exc)) from exc
+        raise RuntimeError('Could not retrieve Maya %s documentation from %s: %s. Plugin nodes may have no Autodesk page.' % (maya_version, url, exc)) from exc
     search = p.get('search', '').lower()
     matches = [dict(line=i + 1, text=line) for i, line in enumerate(lines) if search in line.lower()]
     offset, limit = p.get('offset', 0), p.get('limit', 100)
-    return dict(source=url, maya_version='2024', items=matches[offset:offset + limit],
+    return dict(source=url, maya_version=maya_version, items=matches[offset:offset + limit],
                 total=len(matches), offset=offset,
                 next_offset=offset + limit if offset + limit < len(matches) else None,
                 available_sources=list(SOURCES) + ['node'],
@@ -121,9 +126,9 @@ PAGE = {'offset': {'type': 'integer', 'minimum': 0, 'default': 0},
 def tool_definitions():
     from mcp.types import Tool
     specs = [
-        ('get_maya_node_editor_documentation', 'Read searchable Maya 2024 official documentation. Page through menus, marking_menus, preferences, command, or node (requires node_type). Internet required; returns source URL and coverage limits.',
-         dict(source={'type': 'string', 'enum': list(SOURCES) + ['node'], 'default': 'menus'}, node_type={'type': 'string'}), []),
-        ('list_maya_node_types', 'Search all node types currently registered in Maya 2024, including loaded plugins. Does not load plugins or create nodes.',
+        ('get_maya_node_editor_documentation', 'Read searchable official Maya 2024 or 2027 documentation. Page through menus, marking_menus, preferences, command, or node (requires node_type). Select maya_version; defaults to 2027.',
+         dict(source={'type': 'string', 'enum': list(SOURCES) + ['node'], 'default': 'menus'}, node_type={'type': 'string'}, maya_version={'type': 'string', 'enum': list(SUPPORTED_MAYA_VERSIONS), 'default': '2027'}), []),
+        ('list_maya_node_types', 'Search node types registered in the connected Maya 2024 or 2027 session, including loaded plugins. Does not load plugins or create nodes.',
          dict(include_abstract={'type': 'boolean', 'default': False}), []),
         ('inspect_maya_node_type', 'Read node type classification, plugin, and paginated attribute structure/flags without creating nodes. For descriptions/defaults/ranges use official node documentation.',
          dict(node_type={'type': 'string'}), ['node_type']),

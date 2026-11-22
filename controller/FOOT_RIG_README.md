@@ -1,4 +1,4 @@
-# Maya 2024 발 컨트롤 스크립트
+# Maya 2024/2027 발 컨트롤 스크립트
 
 ## 기존 발 좌표 보정
 
@@ -48,7 +48,7 @@ Outliner에서 **L_Foot_ctrlGrp 또는 R_Foot_ctrlGrp 하나만 선택**하면 �
 
 현재 씬의 Ankle 그룹에 달린 orientConstraint는 **입력 target만 있고 출력이 그룹 회전에 연결되어 있지 않았습니다.** 생성 스크립트는 그 상태를 보존하며, target은 입력 Hip 위의 최상위 조인트로 연결합니다. 그룹 회전을 구동하도록 임의로 연결하지 않습니다.
 
-지원 조건: Maya 2024, Y-up, cm 단위, 정확히 5개 조인트의 직접 체인, 꺾인 무릎, 참조되지 않고 회전이 잠기거나 외부 구동되지 않은 타깃. 기존 발 리그의 위치만 수정하려면 생성기가 아닌 보정기를 사용하세요.
+지원 조건: Maya 2024 및 2027, Y-up, cm 단위, 정확히 5개 조인트의 직접 체인, 꺾인 무릎, 참조되지 않고 회전이 잠기거나 외부 구동되지 않은 타깃. 기존 발 리그의 위치만 수정하려면 생성기가 아닌 보정기를 사용하세요.
 
 PV 거리는 다리 전체 길이로 밀어내지 않고, 원본 템플릿의 무릎→PV 거리 비율(다리 길이의 약 24%)을 유지합니다. 발의 XZ 방향에 맞춰 앞쪽 방향을 옮기며 오른쪽 체인은 좌우 방향을 반전합니다. 현재 무릎의 굽힘 평면과 새 PV 방향이 다르면 IK twist로 보상해 원본 다리 자세를 유지합니다. `reposition_foot_pole(hip, toe, control, group, handle)`은 기존 PV의 위치와 twist만 보정하고 한 번의 Undo를 지원합니다.
 
@@ -71,4 +71,4 @@ build_foot_rig.build_foot_rig('my_hip', 'my_toe', namespace='NewFootRig', bank_m
 
 기존 리그를 임시 보정 후 Undo하여 좌표·연결·원본 조인트 행렬 복원을 검사했습니다. 별도의 임시 조인트 체인에서 생성, 커브 수, IK 3개, Pole Constraint, 회전 컨트롤의 실제 평가, 기존 IK 중복 생성 거부, 씬 전역 설정 유지, Undo 복원을 검사했습니다. `validation/results/foot_alignment_verification.json`, `foot_builder_verification.json`에 결과가 기록됩니다.
 
-참고: [Maya 2024 xform](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/xform.html), [ikHandle](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/ikHandle.html).
+참고: [Maya 2024 xform](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/xform.html), [ikHandle](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/ikHandle.html), [Maya 2027 xform](https://help.autodesk.com/cloudhelp/2027/ENU/Maya-Tech-Docs/CommandsPython/xform.html), [ikHandle](https://help.autodesk.com/cloudhelp/2027/ENU/Maya-Tech-Docs/CommandsPython/ikHandle.html).

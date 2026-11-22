@@ -1,4 +1,4 @@
-# 체인 로컬 축 자동 정렬 — Maya 2024
+# 체인 로컬 축 자동 정렬 — Maya 2024/2027
 
 `joint_axis_twist_dialog.py`를 실행합니다. 외부 패키지나 다른 스크립트가 필요하지 않습니다.
 
@@ -40,7 +40,9 @@ Ctrl+Z 한 번으로 적용 전체를 복원합니다. 적용 중 검증 실패 
 스키닝·IK·애니메이션 연결이 없는 스켈레톤 정렬용입니다.
 잠금/연결된 채널, 인스턴스, 참조 노드, 비기본 스케일·피벗·오프셋 행렬 등은 오류를 표시하고 중단합니다.
 
-Maya 2024 공식 문서:
+Autodesk 공식 문서:
 - [Rotate Tool / Gimbal](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Basics/files/GUID-C2D0F80C-812B-465D-A634-DB6ECFABFCB3.htm)
 - [xform](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/xform.html)
 - [listRelatives](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/CommandsPython/listRelatives.html)
+- [Maya 2027 xform](https://help.autodesk.com/cloudhelp/2027/ENU/Maya-Tech-Docs/CommandsPython/xform.html)
+- [Maya 2027 listRelatives](https://help.autodesk.com/cloudhelp/2027/ENU/Maya-Tech-Docs/CommandsPython/listRelatives.html)

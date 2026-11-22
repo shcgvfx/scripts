@@ -60,8 +60,9 @@ def connection_index(connected_plugs, attribute_names):
 
 def inspect(action, p):
     version = cmds.about(version=True)
-    if not str(version).startswith('2024'):
-        raise RuntimeError('These tools target Maya 2024; connected version: ' + str(version))
+    version_year = str(version).split('.', 1)[0]
+    if version_year not in {'2024', '2027'}:
+        raise RuntimeError('Supported Maya versions are 2024 and 2027; connected version: ' + str(version))
     offset, limit = p.get('offset', 0), p.get('limit', 100)
     search = p.get('search', '').lower()
     if action == 'types':
@@ -81,7 +82,7 @@ def inspect(action, p):
                     pass  # Not every attribute supports defaults, ranges, or enum fields.
         result.update(node_type=name, classification=cls.classification,
                       plugin=cls.pluginName, type_id=cls.typeId.id(),
-                      documentation='https://help.autodesk.com/cloudhelp/2024/ENU/Maya-Tech-Docs/Nodes/' + name + '.html',
+                      documentation='https://help.autodesk.com/cloudhelp/' + version_year + '/ENU/Maya-Tech-Docs/Nodes/' + name + '.html',
                       limitations='Class attributes only; instance dynamic attributes and values require inspect_maya_node.')
     elif action == 'graph':
         editors = sorted(e for e in (cmds.lsUI(editors=True) or [])

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Maya 2024: run this file in the Python Script Editor to open the dialog.
+"""Maya 2024/2027: run this file in the Python Script Editor to open the dialog.
 
 Select cluster HANDLE transforms, then load them into the dialog.
 Creates a static joint chain at world rotate pivots; +X aims at the child,

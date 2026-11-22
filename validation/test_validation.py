@@ -1,4 +1,4 @@
-"""Integration smoke test. Run with Maya 2024 mayapy; creates only temporary scenes."""
+"""Integration smoke test. Run with Maya 2024 or 2027 mayapy; creates only temporary scenes."""
 import hashlib
 import json
 import pathlib

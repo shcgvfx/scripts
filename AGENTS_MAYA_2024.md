@@ -4,6 +4,8 @@
 
 Maya 2024를 대상으로 한 작업에만 이 문서의 버전별 자료를 사용한다. 현재 기본 사용 버전은 Maya 2027이며, 2024 작업은 사용자가 명시하거나 대상 프로젝트가 2024임이 확인된 경우에 적용한다.
 
+Maya 2024는 Python 3.10 및 Qt 5 / PySide2 기반이다. Maya 2027과 함께 지원하는 코드는 버전에 맞는 Qt 바인딩을 선택해야 한다.
+
 - 사용자 문서: https://help.autodesk.com/view/MAYAUL/2024/ENU/
 - 개발자 문서(API/SDK): https://help.autodesk.com/view/MAYADEV/2024/ENU/
 - Python API 2.0 레퍼런스: https://help.autodesk.com/cloudhelp/2024/ENU/MAYA-API-REF/py_ref/index.html

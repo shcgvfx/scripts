@@ -1,4 +1,4 @@
-"""Maya 2024 mayapy verification; operates only in a fresh standalone scene."""
+"""Maya 2024/2027 mayapy verification; operates only in a fresh standalone scene."""
 import importlib.util
 import json
 import math

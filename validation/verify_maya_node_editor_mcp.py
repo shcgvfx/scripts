@@ -22,7 +22,7 @@ async def main():
                 result = await session.call_tool(name, args)
                 assert not result.isError, result
                 value = json.loads(result.content[0].text)
-                assert value["maya_version"] == "2024", value
+                assert str(value["maya_version"]).split(".", 1)[0] in {"2024", "2027"}, value
                 assert "items" in value
                 report["checks"].append({"tool": name, "arguments": args, "total": value["total"], "passed": True})
                 print("PASS:", name, "total=", value["total"])
