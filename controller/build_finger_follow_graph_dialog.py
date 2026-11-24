@@ -17,7 +17,7 @@ def _leaf(node):
 def _key(name):
     name = _leaf(name).lower()
     suffix = re.compile(
-        r"(?:_?offset|_?placement|_?grp|_?ctl|_?control|_?jnt|_?joint|_?env)$"
+        r"(?:_drv_?jnt|_?offset|_?placement|_?grp|_?ctl|_?control|_?jnt|_?joint|_?env)$"
     )
     while True:
         stripped = suffix.sub("", name)
@@ -97,12 +97,13 @@ def discover(follow_names=None, switch_name=SWITCH, wrist_names=None):
 
     pairs = []
     for offset in sorted(offsets):
+        control = _control_for_offset(offset)
         candidates = [joint for joint in joints if _key(joint) == _key(offset)]
         if len(candidates) == 1 and offset_counts[_key(offset)] == 1:
             joint = candidates[0]
-            pairs.append((offset, _control_for_offset(offset), joint))
+            pairs.append((offset, control, joint))
         else:
-            pairs.append((offset, None, None))
+            pairs.append((offset, control, None))
     return follows, switch, pairs
 
 
