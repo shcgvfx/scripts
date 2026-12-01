@@ -19,6 +19,9 @@ import mca_core.editor_api_server as server
 def restore():
     if cmds.about(batch=True):
         raise RuntimeError('Run this script in the interactive Maya session.')
+    version = str(cmds.about(version=True)).split('.')[0]
+    if version != '2027':
+        raise RuntimeError('Recovery targets Maya 2027; current version: ' + version)
     from mca_core.editor_api import get_api
     if get_api() is None:
         from mca_maya.maya_window import show_mca_editor
