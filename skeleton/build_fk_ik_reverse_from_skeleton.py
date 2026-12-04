@@ -174,6 +174,7 @@ def create(plan, suffix, prefix):
     chains, layouts, groups = plan
     matrices = {node: cmds.xform(node, query=True, worldSpace=True, matrix=True)
                 for _, _, _, chain in chains for node in chain}
+    built_joint_frames = {}
     reverse_matrices = {}
     for side, foot, layout in layouts:
         # Reverse-foot joints share the matching skeleton joint's neutral world
@@ -223,6 +224,7 @@ def create(plan, suffix, prefix):
                        for a, b in zip(matrices[node], actual_matrix)):
                     raise ValueError('FK/IK joint frame alignment failed: {} <- {}'.format(
                         copy, node))
+                built_joint_frames[copy] = (node, list(matrices[node]))
                 copies[node] = copy
                 previous = copy
             if kind == 'IK':
@@ -262,6 +264,17 @@ def create(plan, suffix, prefix):
                        for a, b in zip(desired_matrix, actual_matrix)):
                     raise ValueError('Reverse joint frame alignment failed: ' + node)
                 created[role] = node
+        # IK handle creation and later hierarchy operations can affect joint
+        # frames. Recheck every FK/IK copy after the complete build, not only
+        # immediately after each duplicate was parented.
+        for copy, (source, expected_matrix) in built_joint_frames.items():
+            if not cmds.objExists(copy):
+                raise ValueError('Built system joint disappeared: ' + copy)
+            actual_matrix = cmds.xform(copy, query=True, worldSpace=True, matrix=True)
+            if any(abs(a - b) > 1e-5 * max(1.0, abs(a), abs(b))
+                   for a, b in zip(expected_matrix, actual_matrix)):
+                raise ValueError('Final FK/IK joint frame alignment failed: {} <- {}'.format(
+                    copy, source))
     finally:
         cmds.undoInfo(closeChunk=True)
     return groups

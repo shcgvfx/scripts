@@ -128,6 +128,67 @@ def fit_spine_curve(curve_transform, joints):
             raise ValueError('Spine spline does not pass through joint pivot: ' + leaf(joint))
 
 
+def _spine_spline_handle(joints):
+    """Find an existing spline handle on this spine chain, if any.
+
+    Maya rejects a second spline handle over an already solved joint span.
+    Exact-span handles can safely be reused with the control-driven curve;
+    partial overlaps are ambiguous and must be reported before building.
+    """
+    chain = [cmds.ls(node, long=True, type='joint')[0] for node in joints]
+    indices = {node: index for index, node in enumerate(chain)}
+    exact = []
+    overlaps = []
+    for handle in cmds.ls(type='ikHandle', long=True) or []:
+        try:
+            solver = cmds.ikHandle(handle, query=True, solver=True)
+            if _ik_solver_type(solver).lower() != 'iksplinesolver':
+                continue
+            start = cmds.ikHandle(handle, query=True, startJoint=True)
+            start_matches = cmds.ls(start, long=True, type='joint') or []
+            effector = cmds.ikHandle(handle, query=True, endEffector=True)
+            end = (cmds.listRelatives(effector, parent=True, fullPath=True) or [None])[0]
+            if not start_matches or end not in indices or start_matches[0] not in indices:
+                continue
+            first, last = indices[start_matches[0]], indices[end]
+            if first > last:
+                first, last = last, first
+            if first == 0 and last == len(chain) - 1:
+                exact.append(handle)
+            else:
+                overlaps.append((handle, first, last))
+        except (RuntimeError, TypeError, IndexError):
+            continue
+    if len(exact) > 1:
+        raise ValueError('Multiple spline IK handles already span the spine chain: ' +
+                         ', '.join(exact))
+    if exact and overlaps:
+        raise ValueError('The spine already has an exact spline handle plus overlapping handles: ' +
+                         ', '.join([exact[0]] + [item[0] for item in overlaps]))
+    if not exact and overlaps:
+        details = ', '.join('{} (chain joints {}-{})'.format(item[0], item[1], item[2])
+                            for item in overlaps)
+        raise ValueError('Cannot add a spine spline handle because existing spline handles '
+                         'overlap the requested chain: ' + details)
+    return exact[0] if exact else None
+
+
+def _connect_spine_curve(handle, curve_transform):
+    shapes = cmds.listRelatives(curve_transform, shapes=True, fullPath=True,
+                                noIntermediate=True, type='nurbsCurve') or []
+    if len(shapes) != 1:
+        raise ValueError('Expected one output curve shape under: ' + curve_transform)
+    destination = handle + '.inCurve'
+    source = shapes[0] + '.worldSpace[0]'
+    incoming = cmds.listConnections(destination, source=True, destination=False,
+                                    plugs=True) or []
+    for old_source in incoming:
+        if old_source != source:
+            cmds.disconnectAttr(old_source, destination)
+    if not cmds.isConnected(source, destination):
+        cmds.connectAttr(source, destination, force=True)
+
+
 def pv_geometry(start, middle, end, distance):
     a, b, c = map(world_position, (start, middle, end))
     l1, l2, span = (b-a).length(), (c-b).length(), (c-a).length()
@@ -811,6 +872,9 @@ def _control_area_group(base, area):
 def build(top, controls, size, system_root=None, skeleton_root=None):
     # Snapshot first so newly created controls cannot influence source values.
     transforms = {item['node']: cmds.xform(item['node'], q=True, ws=True, matrix=True) for item in controls}
+    spine_nodes = next((item.get('spine_curve_joints') for item in controls
+                        if item.get('spine_curve_joints')), None)
+    existing_spine_handle = _spine_spline_handle(spine_nodes) if spine_nodes else None
     cmds.undoInfo(openChunk=True, chunkName='Build Unconnected Controls')
     succeeded = False
     try:
@@ -818,8 +882,6 @@ def build(top, controls, size, system_root=None, skeleton_root=None):
         root = full_transform_path(cmds.createNode('transform', name=top, parent=parent))
         cmds.createNode('transform', name='BASE_CONTROL_GRP', parent=root)
         base = root + '|BASE_CONTROL_GRP'
-        spine_nodes = next((item.get('spine_curve_joints') for item in controls
-                            if item.get('spine_curve_joints')), None)
         if spine_nodes:
             spine_group = full_transform_path(cmds.createNode(
                 'transform', name='Spine_Spline_IK_grp', parent=base))
@@ -1001,12 +1063,16 @@ def build(top, controls, size, system_root=None, skeleton_root=None):
             chest_fk = spine_joint_paths.get('M_chest_FK_jnt')
             if not pelvis_fk or not chest_fk:
                 raise ValueError('Spine spline requires both pelvis and chest FK joints.')
-            cmds.ikHandle(
-                name='Spine_Spline_IK_handle', solver='ikSplineSolver',
-                startJoint=spine_nodes[0], endEffector=spine_nodes[-1],
-                curve=spine_curve, createCurve=False, parentCurve=False,
-                simplifyCurve=False, rootOnCurve=True, snapCurve=False,
-                createRootAxis=False, rootTwistMode=False)
+            if existing_spine_handle:
+                spline_handle = existing_spine_handle
+            else:
+                spline_handle = cmds.ikHandle(
+                    name='Spine_Spline_IK_handle', solver='ikSplineSolver',
+                    startJoint=spine_nodes[0], endEffector=spine_nodes[-1],
+                    curve=spine_curve, createCurve=False, parentCurve=False,
+                    simplifyCurve=False, rootOnCurve=True, snapCurve=False,
+                    createRootAxis=False, rootTwistMode=False)[0]
+            _connect_spine_curve(spline_handle, spine_curve)
             cmds.skinCluster(pelvis_fk, chest_fk, spine_curve,
                              toSelectedBones=True, name='Spine_Spline_CRV_skinCluster')
         for item in controls:
