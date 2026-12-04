@@ -1,0 +1,1847 @@
+"""Build a controller hierarchy with embedded, procedural Maya curve shapes.
+
+The active dialog workflow uses only selected skeleton and system groups. It
+does not inspect or require a reference controls group or external shape data.
+"""
+import math
+import re
+import maya.cmds as cmds
+import maya.api.OpenMaya as om
+from maya import OpenMayaUI
+from PySide6 import QtWidgets
+from shiboken6 import wrapInstance
+
+
+def leaf(node):
+    return node.rsplit('|', 1)[-1].rsplit(':', 1)[-1]
+
+
+def root_path(node):
+    matches = cmds.ls(node, long=True, type='transform') or []
+    if len(matches) != 1:
+        raise ValueError('Load one unambiguous transform group: ' + node)
+    return matches[0]
+
+
+def default_group_paths():
+    """Return only existing, exact paths in the working character rig."""
+    result = {}
+    for role, path in (('skeleton', '|CHARACTER_RIG_GRP|SKELETON_GRP'),
+                       ('system', '|CHARACTER_RIG_GRP|SYSTEM_GRP')):
+        matches = cmds.ls(path, long=True, type='transform') or []
+        if len(matches) == 1:
+            result[role] = matches[0]
+    return result
+
+
+def full_transform_path(node):
+    """Resolve a Maya transform name to its unique absolute DAG path."""
+    matches = cmds.ls(node, long=True, type='transform') or []
+    if len(matches) != 1:
+        raise ValueError('Expected one transform after creation: {}; found {}'.format(node, len(matches)))
+    return matches[0]
+
+
+
+
+def joint_index(group, suffix):
+    nodes = cmds.listRelatives(root_path(group), allDescendents=True, fullPath=True, type='joint') or []
+    result = {}
+    for node in nodes:
+        name = leaf(node)
+        # Twist/roll joint systems are handled separately from the main rig.
+        if (re.search(r'(?:^|_)(?:twist|roll)(?:_|$)', name, re.I) or
+                any(re.search(r'(?:^|_)(?:twist|roll)(?:_|$)', leaf(part), re.I)
+                    for part in node.split('|')[:-1] if part)):
+            continue
+        if name.lower().endswith(suffix.lower()):
+            key = name[:-len(suffix)].lower()
+            result.setdefault(key, []).append(node)
+    return result
+
+
+def controls_parent(skeleton_group, system_group):
+    """Place the generated controls beside the selected rig groups."""
+    skeleton = root_path(skeleton_group)
+    system = root_path(system_group)
+    skeleton_parent = (cmds.listRelatives(skeleton, parent=True, fullPath=True) or [None])[0]
+    system_parent = (cmds.listRelatives(system, parent=True, fullPath=True) or [None])[0]
+    if skeleton_parent and skeleton_parent == system_parent:
+        return skeleton_parent
+    raise ValueError('Skeleton and system groups must share the same character parent.')
+
+
+def find(index, name, required=True):
+    values = index.get(name.lower(), [])
+    if not values and 'sholder' in name.lower():
+        values = index.get(name.lower().replace('sholder', 'shoulder'), [])
+    elif not values and 'shoulder' in name.lower():
+        values = index.get(name.lower().replace('shoulder', 'sholder'), [])
+    if len(values) > 1 or (required and not values):
+        raise ValueError('{}: expected one joint, found {}.'.format(name, len(values)))
+    return values[0] if values else None
+
+
+def world_position(node):
+    return om.MVector(*cmds.xform(node, q=True, ws=True, translation=True))
+
+
+def spine_chain(skeleton_group, suffix):
+    index = joint_index(skeleton_group, suffix)
+    pelvis, chest = find(index, 'M_pelvis'), find(index, 'M_chest')
+    chain, current = [], chest
+    while current:
+        if cmds.nodeType(current) == 'joint':
+            chain.append(current)
+        if current == pelvis:
+            break
+        current = (cmds.listRelatives(current, parent=True, fullPath=True) or [None])[0]
+    if current != pelvis or len(chain) < 2:
+        raise ValueError('Chest must descend from pelvis through at least two joints.')
+    return list(reversed(chain))
+
+
+def fit_spine_curve(curve_transform, joints):
+    world_inverse = om.MMatrix(cmds.xform(curve_transform, q=True, ws=True, matrix=True)).inverse()
+    points = []
+    for joint in joints:
+        point = om.MPoint(*cmds.xform(joint, q=True, ws=True, translation=True)) * world_inverse
+        points.append((point.x, point.y, point.z))
+    if any(om.MVector(*(points[i+1][j] - points[i][j] for j in range(3))).length() < 1e-8
+           for i in range(len(points)-1)):
+        raise ValueError('Consecutive spine joints occupy the same position.')
+    temp = cmds.curve(degree=min(3, len(points)-1), editPoint=points, name='spineCurveBuildTemp#')
+    shape = (cmds.listRelatives(temp, shapes=True, fullPath=True, type='nurbsCurve') or [None])[0]
+    if not shape:
+        raise ValueError('Failed to create the interpolated spine curve.')
+    cmds.parent(shape, curve_transform, shape=True, relative=True)
+    cmds.delete(temp)
+    shape = (cmds.listRelatives(curve_transform, shapes=True, fullPath=True,
+                               noIntermediate=True, type='nurbsCurve') or [None])[0]
+    selection = om.MSelectionList()
+    selection.add(shape)
+    curve_fn = om.MFnNurbsCurve(selection.getDagPath(0))
+    for joint in joints:
+        point = om.MPoint(*cmds.xform(joint, q=True, ws=True, translation=True))
+        closest, _ = curve_fn.closestPoint(point, space=om.MSpace.kWorld)
+        if point.distanceTo(closest) > 1e-5:
+            raise ValueError('Spine spline does not pass through joint pivot: ' + leaf(joint))
+
+
+def pv_geometry(start, middle, end, distance):
+    a, b, c = map(world_position, (start, middle, end))
+    l1, l2, span = (b-a).length(), (c-b).length(), (c-a).length()
+    total = l1 + l2
+    eps = max(total, 1.0) * 1e-7
+    if min(l1, l2, span) < eps:
+        raise ValueError('Invalid PV chain joint positions: ' + middle)
+    axis = (c-a).normal()
+    centre = a + axis * ((l1*l1-l2*l2+span*span) / (2.0*span))
+    radial = b-centre
+    radial -= axis * (radial*axis)
+    radius = radial.length()
+    if radius < eps:
+        raise ValueError('PV direction is undefined for a straight chain: ' + middle)
+    up = (a-c).normal()
+    forward = (radial.normal() - up * (radial.normal()*up)).normal()
+    right = (up ^ forward).normal()
+    forward = (right ^ up).normal()
+    pos = centre + forward * (radius + total*distance)
+    return pos, [right.x,right.y,right.z,0,up.x,up.y,up.z,0,
+                 forward.x,forward.y,forward.z,0,pos.x,pos.y,pos.z,1]
+
+
+def pv_position(start, middle, end, distance):
+    return pv_geometry(start, middle, end, distance)[0]
+
+
+def match_pv_placement_to_locator(placement, locator_or_matrix):
+    """Match placement translate, rotate, and scale to a PV locator or matrix."""
+    temporary = not isinstance(locator_or_matrix, str)
+    locator = cmds.spaceLocator(name='pvPlacementTemp#')[0] if temporary else locator_or_matrix
+    try:
+        if temporary:
+            cmds.xform(locator, ws=True, matrix=locator_or_matrix)
+        elif not cmds.objExists(locator):
+            raise ValueError('PV driver locator does not exist: ' + locator)
+        cmds.matchTransform(placement, locator, position=True, rotation=True, scale=True)
+    finally:
+        if temporary and cmds.objExists(locator):
+            cmds.delete(locator)
+
+
+def color_limb_curves(target):
+    name = leaf(target).lower()
+    color = 9 if name.startswith('l_') else 21 if name.startswith('r_') else 17
+    for shape in cmds.listRelatives(target, shapes=True, fullPath=True, type='nurbsCurve') or []:
+        cmds.setAttr(shape + '.overrideEnabled', 1)
+        cmds.setAttr(shape + '.overrideColor', color)
+
+
+def make_pv_aim_shape(target, size):
+    """Create an Aim Target curve at the control's local origin."""
+    outlines = []
+    for radius, count in ((0.39, 48), (0.13, 32)):
+        outlines.append([(size * radius * math.cos(2 * math.pi * i / count),
+                          size * radius * math.sin(2 * math.pi * i / count), 0.0)
+                         for i in range(count + 1)])
+    outlines.extend([[(0, size * .47, 0), (0, size * .19, 0)],
+                     [(0, -size * .19, 0), (0, -size * .47, 0)],
+                     [(size * .19, 0, 0), (size * .47, 0, 0)],
+                     [(-size * .19, 0, 0), (-size * .47, 0, 0)]])
+    for points in outlines:
+        curve = cmds.curve(degree=1, point=points, name='pvAimShapeTemp#')
+        for shape in cmds.listRelatives(curve, shapes=True, fullPath=True,
+                                        type='nurbsCurve') or []:
+            cmds.parent(shape, target, shape=True, relative=True)
+        cmds.delete(curve)
+    color_limb_curves(target)
+
+
+def setup_help_group(controls_root):
+    prefix = leaf(controls_root)
+    suffix = '_CONTROLS_GRP'
+    if prefix.upper().endswith(suffix):
+        prefix = prefix[:-len(suffix)]
+    setup_name = prefix + '_SETUP_GRP'
+    setups = cmds.ls(setup_name, long=True, type='transform') or []
+    if len(setups) > 1:
+        raise ValueError('Multiple setup groups match: ' + setup_name)
+    setup = setups[0] if setups else cmds.createNode('transform', name=setup_name)
+    helps = [node for node in (cmds.listRelatives(setup, children=True, fullPath=True,
+                                                  type='transform') or [])
+             if leaf(node).lower() == 'help']
+    if len(helps) > 1:
+        raise ValueError('Multiple Help groups found under ' + setup_name)
+    return helps[0] if helps else cmds.createNode('transform', name='Help', parent=setup)
+
+
+def create_pv_driver_locator(help_group, name, matrix, size):
+    path = help_group + '|' + name
+    if cmds.objExists(path):
+        raise ValueError('PV driver locator already exists: ' + path)
+    locator = cmds.spaceLocator(name='pvDriverTemp#')[0]
+    cmds.xform(locator, ws=True, matrix=matrix)
+    locator = cmds.parent(locator, help_group, absolute=True)[0]
+    locator = cmds.rename(locator, name)
+    shape = (cmds.listRelatives(locator, shapes=True, fullPath=True, type='locator') or [None])[0]
+    if not shape:
+        raise ValueError('Could not create PV driver locator: ' + name)
+    for axis in 'XYZ':
+        cmds.setAttr(shape + '.localScale' + axis, size)
+    cmds.setAttr(shape + '.overrideEnabled', 1)
+    cmds.setAttr(shape + '.overrideColor', 17)
+    return locator
+
+
+def plan(skeleton_group, system_group, suffix, prefix, distance, switch_distance=0.35):
+    if not suffix:
+        raise ValueError('Enter the skeleton joint suffix.')
+    if prefix and not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', prefix):
+        raise ValueError('Prefix must be a valid Maya name or blank.')
+    top = (prefix.rstrip('_') + '_' if prefix else '') + 'CONTROLS_GRP'
+    parent = controls_parent(skeleton_group, system_group)
+    if cmds.objExists(parent + '|' + top):
+        raise ValueError('Top controls group already exists: ' + parent + '|' + top)
+    skeleton = joint_index(skeleton_group, suffix)
+    spine_nodes = spine_chain(skeleton_group, suffix)
+    fk = joint_index(system_group, '_FK_jnt')
+    ik = joint_index(system_group, '_IK_jnt')
+    reverse = joint_index(system_group, '_rev_jnt')
+    left_hip, right_hip = find(skeleton, 'L_hip', False), find(skeleton, 'R_hip', False)
+    pelvis_joint = find(skeleton, 'M_pelvis', False)
+    controls, pivots = [], []
+    limb_keys = set()
+    for side in ('L_', 'R_'):
+        for part, fk_roles, ik_roles in (
+                ('Arm', ('sholder', 'elbow', 'wrist'), ('sholder', 'elbow', 'wrist')),
+                ('Leg', ('hip', 'knee', 'ankle'), ('hip', 'knee', 'ankle', 'ball', 'toe'))):
+            # System chains are optional; partial chains are an error.
+            all_roles = set(fk_roles + ik_roles)
+            present = any(find(fk, side + role, False) or find(ik, side + role, False) for role in all_roles)
+            if not present:
+                continue
+            if part == 'Arm':
+                scapula = find(skeleton, side + 'scapula', False)
+                if scapula:
+                    for channel in ('translate', 'rotate'):
+                        for axis in 'XYZ':
+                            plug = scapula + '.' + channel + axis
+                            if cmds.connectionInfo(plug, sourceFromDestination=True):
+                                raise ValueError(
+                                    'Scapula must inherit its parent without existing transform inputs: '
+                                    + plug)
+            fk_nodes = [find(fk, side + role) for role in fk_roles]
+            ik_nodes = [find(ik, side + role) for role in ik_roles]
+            skeleton_fk = [find(skeleton, side + role) for role in fk_roles]
+            skeleton_ik = [find(skeleton, side + role) for role in ik_roles]
+            limb_keys.update((side + role).lower() for role in all_roles)
+            prev = None
+            for role, node, system_joint in zip(fk_roles, skeleton_fk, fk_nodes):
+                name = side + role + '_FK'
+                entry = dict(name=name, node=node, area=side + part + '_FK',
+                             parent=prev, style='fk', system_fk_joint=system_joint)
+                controls.append(entry)
+                prev = name
+            end_role = 'wrist' if part == 'Arm' else 'ankle'
+            end_control = dict(name=side + end_role + '_IK', node=skeleton_ik[2],
+                               area=side + part + '_IK', parent=None,
+                               style='ik' if part == 'Arm' else 'foot',
+                               system_ik_joint=ik_nodes[2])
+            if part == 'Leg':
+                end_control.update(placement_name=side + 'ankle_placement',
+                                   offset_name=side + 'ankle_offset', ctrl_name=side + 'ankle_ctl')
+            controls.append(end_control)
+            if part == 'Leg':
+                for role, index in (('hip', 0), ('ball', 3)):
+                    entry = dict(name=side + role + '_IK', node=skeleton_ik[index],
+                                 area=side + part + '_IK', parent=None,
+                                 system_ik_joint=ik_nodes[index],
+                                 style='hip' if role == 'hip' else 'toe')
+                    if role == 'ball':
+                        entry.update(placement_name=side + 'ball_IK_ctl_placement',
+                                     offset_name=side + 'ball_IK_ctl_offset',
+                                     ctrl_name=side + 'ball_IK_ctl_grp',
+                                     system_node_constraints=[
+                                         ('parentConstraint', side + 'heel_rev_jnt')])
+                    controls.append(entry)
+                if find(reverse, side + 'heel', False):
+                    controls.append(dict(name=side + 'foot_roll_IK', node=skeleton_ik[2],
+                                         area=side + part + '_IK', parent=None, style='roll',
+                                         orientation_node=skeleton_ik[3],
+                                         placement_name=side + 'roll_IK_ctl_placement',
+                                         offset_name=side + 'roll_IK_ctl_offset',
+                                         ctrl_name=side + 'IK_roll_ctl'))
+            start = world_position(skeleton_fk[0])
+            reach = sum((world_position(b) - world_position(a)).length()
+                        for a, b in zip(skeleton_fk, skeleton_fk[1:]))
+            if reach < 1e-8:
+                raise ValueError('Switch distance cannot be calculated for zero-length chain: ' + side + part)
+            if part == 'Leg' and left_hip and right_hip:
+                lateral = world_position(left_hip) - world_position(right_hip)
+                lateral.y = 0
+                if lateral.length() < 1e-8:
+                    raise ValueError('Cannot determine horizontal left/right hip direction.')
+                lateral = lateral.normal() * (1 if side == 'L_' else -1)
+            elif pelvis_joint:
+                lateral = start - world_position(pelvis_joint)
+                lateral.y = 0
+                if lateral.length() < 1e-8:
+                    raise ValueError('Cannot determine outward direction from pelvis: ' + side + part)
+                lateral.normalize()
+            else:
+                raise ValueError('A pelvis joint or both hips are needed to determine switch direction.')
+            switch_pos = start + lateral * (reach * switch_distance)
+            if part == 'Leg':
+                switch_pos.y -= reach * switch_distance
+            # Like the reference rig, scapula inherits the upchest driver;
+            # the arm's FK/IK blend starts at the shoulder.
+            blend_roles = list(all_roles)
+            blend_links = []
+            for role in blend_roles:
+                driver_joint = find(skeleton, side + role, False)
+                fk_joint = find(fk, side + role, False)
+                ik_joint = find(ik, side + role, False)
+                if driver_joint and (fk_joint or ik_joint):
+                    axes = {'translate': ['x', 'y', 'z'],
+                            'rotate': ['x', 'y', 'z']}
+                    # group2's right hip driver intentionally leaves rotateY
+                    # free; keep that axis policy when rebuilding the blend.
+                    if part == 'Leg' and side == 'R_' and role == 'hip':
+                        axes['rotate'] = ['x', 'z']
+                    blend_links.append({
+                        'driver': driver_joint,
+                        'fk': fk_joint,
+                        'ik': ik_joint,
+                        'axes': axes,
+                        # The source stores arm targets FK then IK, leg targets IK then FK.
+                        'order': ('IK', 'FK') if part == 'Leg' and fk_joint else ('FK', 'IK'),
+                    })
+            controls.append(dict(name=side + part + '_IK_FK_switch', node=skeleton_fk[0],
+                                 area=side + part, parent=None, style='switch', position=tuple(switch_pos),
+                                 switch_driver=side + fk_roles[0] + '_FK',
+                                 joint_blend_links=blend_links,
+                                 label_size=max(reach * 0.12, 0.5),
+                                 placement_name=(side + ('arm' if part == 'Arm' else 'Leg') +
+                                                 '_IK_FK_switch_placement'),
+                                 offset_name=(side + ('arm' if part == 'Arm' else 'Leg') +
+                                              '_IK_FK_switch_offset'),
+                                 ctrl_name=(side + ('arm_IK_FK_switch' if part == 'Arm' else
+                                                    'Leg_IK_FK_switch_ctl'))))
+            pv_pos, pv_matrix = pv_geometry(skeleton_fk[0], skeleton_fk[1], skeleton_fk[2], distance)
+            total_length = sum((world_position(b) - world_position(a)).length()
+                               for a, b in zip(skeleton_fk, skeleton_fk[1:]))
+            pv_name = side + ('elbow_IK' if part == 'Arm' else part + '_PV')
+            controls.append(dict(name=pv_name, node=skeleton_fk[1],
+                                 area=side + part + '_IK', parent=None, style='locator',
+                                 pv_matrix=pv_matrix, pv_role=part, pv_size=max(total_length * 0.10, 0.001),
+                                 position=tuple(pv_pos),
+                                 ctrl_name=(side + 'elbow_IK_ctl' if part == 'Arm' else
+                                            side + 'Leg_PV_ctl')))
+            pivots.append(side + part)
+    if not controls:
+        raise ValueError('No FK/IK limb chains found inside the selected system group.')
+    # Body and fingers follow the skeleton hierarchy. Skip limb joints already
+    # represented by FK/IK controls and leaf tips, which do not need controls.
+    spine_set = set(spine_nodes)
+    body = []
+    for key, matches in skeleton.items():
+        if len(matches) != 1:
+            raise ValueError('Ambiguous skeleton joint: ' + key)
+        node = matches[0]
+        if node in spine_set or leaf(node)[:-len(suffix)].lower() in (
+                'root', 'm_head', 'm_upchest'):
+            continue
+        if re.search(r'(?:^|_)finger_(?!thumb(?:_|$)).*_0$', key, re.I):
+            continue
+        if key in limb_keys or key.endswith('scapula'):
+            continue
+        if any(token in key for token in ('eyes', 'mouth', 'teeth', 'theeth', 'chin')):
+            continue
+        has_joint_children = cmds.listRelatives(node, children=True, type='joint') or []
+        if not has_joint_children and leaf(node)[:-len(suffix)].lower() != 'm_head':
+            continue
+        body.append(node)
+    body.sort(key=lambda n: (n.count('|'), n))
+    body_names = {node: leaf(node)[:-len(suffix)] for node in body}
+    for node in body:
+        parent = (cmds.listRelatives(node, parent=True, fullPath=True) or [None])[0]
+        name = body_names[node]
+        area = name[:2].upper() + 'FINGERS' if 'finger_' in name.lower() else 'BODY'
+        parent_name = body_names.get(parent)
+        while parent and not parent_name:
+            parent = (cmds.listRelatives(parent, parent=True, fullPath=True) or [None])[0]
+            parent_name = body_names.get(parent)
+        if parent_name and (('finger_' in parent_name.lower()) != area.endswith('FINGERS')):
+            parent_name = None
+        entry = dict(name=name, node=node, area=area, parent=parent_name,
+                     style='finger' if area.endswith('FINGERS') else 'body')
+        if area.endswith('FINGERS'):
+            children = cmds.listRelatives(node, children=True, fullPath=True, type='joint') or []
+            if children:
+                entry['finger_size'] = max((world_position(children[0]) - world_position(node)).length() * 0.5, 0.001)
+        controls.append(entry)
+    intermediate = spine_nodes[1:-1]
+    pelvis_node, chest_node = spine_nodes[0], spine_nodes[-1]
+    low_node = next((n for n in intermediate if 'spine1' in leaf(n).lower()),
+                    intermediate[0] if intermediate else pelvis_node)
+    middle_node = next((n for n in intermediate if 'spine2' in leaf(n).lower()),
+                       intermediate[-1] if intermediate else chest_node)
+    controls.extend([
+        dict(name='M_pelvis_ctl', node=pelvis_node, area='BODY', parent=None, style='pelvis',
+             ctrl_name='M_pelvis_ctl', shape_scale=2.5, creates_child_group='M_spine_ctl_grp',
+             spine_curve_joints=spine_nodes),
+        dict(name='M_pelvis_FK', node=pelvis_node, area='BODY', parent=None,
+             parent_group='M_spine_ctl_grp', style='pelvis', shape_scale=2.5),
+        dict(name='M_spine_low_FK', node=low_node, area='BODY', parent=None,
+             parent_group='M_spine_ctl_grp', style='body', shape_scale=3.377 * 0.8,
+             constraints=[('pointConstraint', ['M_pelvis_FK', '@offset:M_pelvis_FK'],
+                           {'translate': []}),
+                          ('orientConstraint', ['M_pelvis_FK', '@offset:M_pelvis_FK'],
+                           {'rotate': []})]),
+        dict(name='M_spine_middle_FK', node=middle_node, area='BODY', parent='M_spine_low_FK',
+             style='body', shape_scale=3.377 * 0.8),
+        dict(name='M_chest_FK', node=chest_node, area='BODY', parent='M_spine_middle_FK',
+             style='body', shape_scale=3.377 * 0.8,
+             driver_constraints=[('orientConstraint', chest_node)]),
+    ])
+    upchest_node = find(skeleton, 'M_upchest', False)
+    if upchest_node:
+        controls.append(dict(name='M_upchest_FK', node=upchest_node, area='UPCHEST', parent=None,
+                             style='body', shape_scale=3.377 * 0.8,
+                             driver_constraints=[('parentConstraint', upchest_node)]))
+    neck_node = find(skeleton, 'M_neck', False)
+    if neck_node:
+        neck_entry = dict(name='M_neck_FK', node=neck_node, area='BODY',
+                          parent='M_chest_FK', style='body', shape_scale=3.377 * 0.8)
+        neck_fk_joint = find(fk, 'M_neck', False)
+        if neck_fk_joint:
+            neck_entry['system_fk_joint'] = neck_fk_joint
+        controls.append(neck_entry)
+    root_joint = find(skeleton, 'root', False)
+    pelvis = pelvis_node
+    if root_joint and pelvis:
+        controls.extend([
+            dict(name='M_root', node=root_joint, area='GLOBAL', parent=None, style='global',
+                 shape_scale=13.298,
+                 driver_constraints=[('pointConstraint', root_joint)]),
+            dict(name='M_motion', node=root_joint, area='GLOBAL', parent='M_root', style='body',
+                 shape_scale=6.015, constrains_system_group=True),
+            dict(name='M_cog', node=pelvis, area='GLOBAL', parent='M_motion', style='cog',
+                 shape_scale=3.1)])
+    names = [item['name'].lower() for item in controls]
+    if len(names) != len(set(names)):
+        raise ValueError('Control names are duplicated in the plan.')
+    return top, controls, pivots
+
+
+def make_curve(style, size):
+    """Create shape CVs locally; positions/rotations stay on skeleton placements."""
+    s = float(size)
+    root = cmds.createNode('transform', name='controlBuildTemp#')
+
+    def add(points):
+        curve = cmds.curve(degree=1, point=points, name='controlOutlineTemp#')
+        for shape in cmds.listRelatives(curve, shapes=True, fullPath=True, type='nurbsCurve') or []:
+            cmds.parent(shape, root, shape=True, relative=True)
+        cmds.delete(curve)
+
+    def ring(radius, plane, count=48):
+        points=[]
+        for i in range(count + 1):
+            angle=2*math.pi*i/count
+            u,v=radius*math.cos(angle),radius*math.sin(angle)
+            points.append((u,v,0) if plane=='xy' else (u,0,v) if plane=='xz' else (0,u,v))
+        add(points)
+
+    if style == 'fk':
+        # CONTROLS_GRP FK profile: three 0-degree orthogonal rings, radius about 0.953.
+        radius=s*.953
+        ring(radius,'xy'); ring(radius,'xz'); ring(radius,'yz')
+    elif style == 'ik':
+        # Wrist IK profile: one XZ ring, radius about 1.1.
+        ring(s*1.108,'xz')
+    elif style == 'switch':
+        # Front-facing XY ring surrounds both centered FK/IK labels.
+        ring(s, 'xy', 64)
+    elif style == 'foot':
+        # Ankle IK profile: three concentric rings on XZ.
+        ring(s*1.108,'xz'); ring(s*.554,'xz'); ring(s*.222,'xz')
+    elif style in ('toe', 'roll'):
+        # Ball and roll controls share the same round YZ profile and counterclockwise arrow.
+        radius=s*(2.34 if style == 'roll' else .78)
+        ring(radius,'yz',64)
+        arc_radius=radius*.92
+        start,end=math.radians(35),math.radians(300)
+        arc=[(0,arc_radius*math.cos(start+(end-start)*i/48),
+              arc_radius*math.sin(start+(end-start)*i/48)) for i in range(49)]
+        add(arc)
+        tangent_y,tangent_z=-math.sin(end),math.cos(end)
+        tip_y,tip_z=arc_radius*math.cos(end),arc_radius*math.sin(end)
+        head_len,head_width=radius*.42,radius*.30
+        base_y=tip_y-tangent_y*head_len
+        base_z=tip_z-tangent_z*head_len
+        perp_y,perp_z=-tangent_z,tangent_y
+        add([(0,base_y+perp_y*head_width,base_z+perp_z*head_width),
+             (0,tip_y,tip_z),
+             (0,base_y-perp_y*head_width,base_z-perp_z*head_width)])
+    elif style in ('body','pelvis'):
+        # Spine and pelvis controls are single XZ rings; their measured radii differ by joint.
+        ring(s,'xz',64)
+    elif style == 'hip':
+        # Hip IK uses the same 3-plane rotation profile as FK.
+        radius=s*.953
+        ring(radius,'xy'); ring(radius,'xz'); ring(radius,'yz')
+    elif style == 'global':
+        # Root source: one XZ ring, four cardinal arms, and four arrow ticks.
+        ring(s*.62,'xz',64)
+        add([(0,0,s*.60),(0,0,s)]); add([(0,0,-s*.60),(0,0,-s)])
+        add([(s*.60,0,0),(s,0,0)]); add([(-s*.60,0,0),(-s,0,0)])
+        add([(-s*.16,0,s*.76),(0,0,s*.94),(s*.16,0,s*.76)])
+        add([(-s*.16,0,-s*.76),(0,0,-s*.94),(s*.16,0,-s*.76)])
+        add([(s*.76,0,-s*.16),(s*.94,0,0),(s*.76,0,s*.16)])
+        add([(-s*.76,0,-s*.16),(-s*.94,0,0),(-s*.76,0,s*.16)])
+    elif style == 'cog':
+        # COG source: outer XZ ring, four satellite rings, and directional marks.
+        ring(s,'xz',64)
+        small=s*.323
+        for cx,cz in ((0,s*1.29),(0,-s*1.29),(s*1.29,0),(-s*1.29,0)):
+            add([(cx+small*math.cos(2*math.pi*i/32),0,
+                  cz+small*math.sin(2*math.pi*i/32)) for i in range(33)])
+        add([(-small*.8,0,s*1.17),(0,0,s*1.55),(small*.8,0,s*1.17)])
+        add([(-small*.8,0,-s*1.17),(0,0,-s*1.55),(small*.8,0,-s*1.17)])
+        for direction in (-1, 1):
+            add([(direction*s*.78,0,0),(direction*s*1.58,0,0),
+                 (direction*s*1.31,0,small*.24),(direction*s*1.58,0,0),
+                 (direction*s*1.31,0,-small*.24)])
+    elif style == 'box':
+        add([(-s,-s,-s),(s,-s,-s),(s,s,-s),(-s,s,-s),(-s,-s,-s),
+             (-s,-s,s),(s,-s,s),(s,s,s),(-s,s,s),(-s,-s,s),
+             (s,-s,s),(s,-s,-s),(s,s,-s),(s,s,s),(-s,s,s),(-s,s,-s)])
+    else:
+        ring(s,'xz',48)
+    return root
+
+
+def make_lollipop(target, size):
+    # create_joint_controls.py default: size .5, XY curve, X rotation 270.
+    def rotated(x, y):
+        return (x * 0.5, 0.0, -y * 0.5)
+    stem = cmds.curve(degree=1, point=[rotated(0, 0), rotated(0, 0.46)], name='fingerShapeTemp#')
+    points = [rotated(0.25 * math.cos(2 * math.pi * i / 40),
+                      0.70 + 0.25 * math.sin(2 * math.pi * i / 40)) for i in range(41)]
+    head = cmds.curve(degree=1, point=points, name='fingerShapeTemp#')
+    for curve in (stem, head):
+        for shape in cmds.listRelatives(curve, shapes=True, fullPath=True) or []:
+            cmds.parent(shape, target, shape=True, relative=True)
+        cmds.delete(curve)
+    color_limb_curves(target)
+
+
+
+
+
+
+
+
+
+
+def _ik_solver_type(solver):
+    """Resolve a Maya solver node name to its actual node type."""
+    if not solver:
+        return ''
+    solver_node = solver.rsplit('|', 1)[-1].rsplit(':', 1)[-1]
+    if cmds.objExists(solver):
+        try:
+            return cmds.nodeType(solver)
+        except (RuntimeError, TypeError):
+            pass
+    # Some Maya queries return the solver instance name, which can have a
+    # namespace or numeric collision suffix instead of the node type string.
+    return re.sub(r'\d+$', '', solver_node)
+
+
+def _target_rp_handle(system_group, side, limb):
+    root = root_path(system_group)
+    # listRelatives(type='ikHandle') can omit IK handle DAG nodes in Maya even
+    # though cmds.ls(type='ikHandle') reports them. Enumerate the node type,
+    # then constrain candidates to the selected SYSTEM_GRP hierarchy.
+    handles = [node for node in (cmds.ls(type='ikHandle', long=True) or [])
+               if node.startswith(root + '|')]
+    matches = []
+    scanned = []
+    for handle in handles:
+        try:
+            solver = cmds.ikHandle(handle, query=True, solver=True)
+        except (RuntimeError, TypeError):
+            scanned.append('{}=<solver query failed>'.format(leaf(handle)))
+            continue
+        name = leaf(handle).lower()
+        solver_type = _ik_solver_type(solver)
+        scanned.append('{}={}'.format(leaf(handle), solver_type or solver or '<none>'))
+        if solver_type.lower() != 'ikrpsolver':
+            continue
+        if not name.startswith(side.lower()) or limb.lower() not in name or 'rp' not in name:
+            continue
+        matches.append(handle)
+    if len(matches) != 1:
+        raise ValueError('Expected one {} {} ikRPsolver handle under {}; found {} among {} IK handles: {}'.format(
+            side, limb, root, len(matches), len(handles), ', '.join(scanned) or '<none>'))
+    return matches[0]
+
+
+def _ensure_arm_rp_handle(system_group, side):
+    """Find or create the arm handle on the selected system's IK chain."""
+    root = root_path(system_group)
+    index = joint_index(root, '_IK_jnt')
+    shoulder = find(index, side + 'sholder')
+    wrist = find(index, side + 'wrist')
+    if not wrist.startswith(shoulder + '|'):
+        raise ValueError('{} wrist IK joint must descend from its shoulder IK joint.'.format(side))
+    # Match the joint chain, not merely a handle name. Never reuse a backup
+    # or a handle attached to a different set of joints.
+    matching = []
+    for handle in cmds.ls(type='ikHandle', long=True) or []:
+        start = cmds.ikHandle(handle, query=True, startJoint=True)
+        starts = cmds.ls(start, long=True, type='joint') or [] if start else []
+        if shoulder not in starts:
+            continue
+        if not handle.startswith(root + '|'):
+            raise ValueError('IK handle for {} is outside {}: {}'.format(shoulder, root, handle))
+        solver = cmds.ikHandle(handle, query=True, solver=True) or ''
+        solver_type = _ik_solver_type(solver)
+        if solver_type.lower() != 'ikrpsolver':
+            raise ValueError('Existing IK handle for {} uses {}, expected ikRPsolver: {}'.format(
+                shoulder, solver_type or '<unknown solver>', handle))
+        effector = cmds.ikHandle(handle, query=True, endEffector=True)
+        end_joints = cmds.listRelatives(effector, parent=True, fullPath=True) or []
+        # Maya parents the effector beneath the joint preceding the end joint.
+        wrist_parent = cmds.listRelatives(wrist, parent=True, fullPath=True) or []
+        if end_joints != wrist_parent:
+            raise ValueError('Existing IK handle does not end at {}: {}'.format(wrist, handle))
+        matching.append(handle)
+    if len(matching) > 1:
+        raise ValueError('Multiple arm IK handles start at {}: {}'.format(shoulder, matching))
+    if matching:
+        return matching[0]
+    group = _resolve_descendant(root, side + 'Arm_IK_Handler_grp')
+    if not group:
+        raise ValueError('Missing or ambiguous {}Arm_IK_Handler_grp under {}'.format(side, root))
+    handle = cmds.ikHandle(startJoint=shoulder, endEffector=wrist, solver='ikRPsolver',
+                           name=side + 'Arm_RP_IKH')[0]
+    return cmds.parent(handle, group, absolute=True)[0]
+
+
+
+
+
+
+
+
+
+
+def named_fk_ik_mode(name, mode):
+    """Use the final FK/IK token so switch names containing both do not cross-match."""
+    matches = list(re.finditer(r'(?:^|_)(FK|IK)(?=_|$)', name, re.I))
+    return bool(matches and matches[-1].group(1).lower() == mode.lower())
+
+
+
+
+
+
+
+
+def set_switch_relationships(controls):
+    by_name = {item['name'].lower(): item for item in controls}
+
+    def add_constraint(target, kind, driver, required=False):
+        item = by_name.get(target.lower())
+        driver_item = by_name.get(driver.lower())
+        if item is None or driver_item is None:
+            if required:
+                raise ValueError('Missing required control relation: {} <- {}'.format(
+                    target, driver))
+            return
+        item.setdefault('constraints', []).append(
+            (kind, driver, {'translate': [], 'rotate': []}))
+        driver_key = tuple(driver) if isinstance(driver, (list, tuple)) else driver
+        if target.lower() == 'm_pelvis_ctl':
+            item.setdefault('constraint_names', {})[(kind, driver_key)] = (
+                'M_pelvis_ctl_placement_parentConstraint1')
+        elif target.lower() == 'm_spine_low_fk':
+            suffix = 'pointConstraint1' if kind == 'pointConstraint' else 'orientConstraint1'
+            item.setdefault('constraint_names', {})[(kind, driver_key)] = (
+                'M_spine_low_FK_placement_' + suffix)
+
+    for item in controls:
+        if item.get('switch_driver'):
+            item['parent'] = None
+            item['constraints'] = [('pointConstraint', item['switch_driver'], {'translate': []})]
+
+    add_constraint('M_pelvis_ctl', 'parentConstraint', 'M_cog', required=True)
+    add_constraint('M_upchest_FK', 'parentConstraint', 'M_chest_FK', required=True)
+    if 'm_upchest_fk' in by_name:
+        by_name['m_upchest_fk']['parent'] = None
+    for side in ('L_', 'R_'):
+        # Follow the wrist control, not the IK-solved elbow joint: the latter
+        # depends on the pole vector and would create an evaluation cycle.
+        add_constraint(side + 'elbow_IK', 'pointConstraint', side + 'wrist_IK')
+        for suffix in ('FK', 'IK'):
+            target = side + 'hip_' + suffix
+            add_constraint(target, 'parentConstraint', 'M_pelvis_FK', required=True)
+        add_constraint(side + 'foot_roll_IK', 'pointConstraint', side + 'ankle_IK')
+        add_constraint(side + 'foot_roll_IK', 'orientConstraint', side + 'ankle_IK')
+        roll = by_name.get((side + 'foot_roll_IK').lower())
+        if roll:
+            for index, (kind, driver, skipped) in enumerate(roll.get('constraints', [])):
+                if kind == 'orientConstraint' and driver == side + 'ankle_IK':
+                    roll['constraints'][index] = (kind, driver, {'rotate': ['y', 'z']})
+        pv = by_name.get((side + 'Leg_PV').lower())
+        if pv and (side + 'ankle_IK').lower() in by_name:
+            pv.setdefault('constraints', []).append(
+                ('orientConstraint', side + 'ankle_IK', {'rotate': []}))
+            if 'm_pelvis_fk' in by_name:
+                pv['pv_reference_targets'] = ['M_pelvis_FK', side + 'ankle_IK']
+        leg_fk = by_name.get((side + 'hip_FK').lower())
+        if leg_fk:
+            leg_fk.setdefault('system_group_constraints', []).append(
+                (side + 'Leg_FK_grp', side + 'Leg_FK_grp'))
+        shoulder = by_name.get((side + 'sholder_FK').lower())
+        if shoulder or 'm_upchest_fk' in by_name:
+            if not shoulder or 'm_upchest_fk' not in by_name:
+                raise ValueError('Incomplete {} shoulder/upchest control relation'.format(side))
+            shoulder.setdefault('controller_group_constraints', []).append(
+                ('arm', side, 'M_upchest_FK'))
+        finger = next((entry for entry in controls
+                       if entry['area'].endswith('FINGERS')
+                       and entry['name'].lower().startswith(side.lower())), None)
+        if finger and (side + 'wrist_FK').lower() in by_name:
+            finger.setdefault('controller_group_constraints', []).append(
+                ('finger', side, side + 'wrist_FK'))
+    return controls
+
+
+
+
+
+
+def _ensure_control_group(parent, name):
+    matches = [node for node in (cmds.listRelatives(parent, children=True, fullPath=True,
+                                                   type='transform') or [])
+               if leaf(node).lower() == name.lower()]
+    if len(matches) > 1:
+        raise ValueError('Duplicate controller group under {}: {}'.format(parent, name))
+    if matches:
+        return full_transform_path(matches[0])
+    return full_transform_path(cmds.createNode('transform', name=name, parent=parent))
+
+
+def _control_area_group(base, area):
+    side = area[:2]
+    lower = area.lower()
+    if area == 'GLOBAL':
+        return base
+    if area == 'UPCHEST':
+        return base
+    if 'arm' in lower:
+        arm = _ensure_control_group(base, side + 'arm_ctl_grp')
+        if 'fingers' in lower:
+            return _ensure_control_group(arm, side + 'finger_ctl_grp')
+        if lower.endswith('_fk'):
+            return _ensure_control_group(arm, side + 'arm_FK_grp')
+        if lower.endswith('_ik'):
+            return _ensure_control_group(arm, side + 'arm_IK_grp')
+        return arm
+    if 'leg' in lower:
+        body = _ensure_control_group(base, 'all_body_ctl_grp')
+        leg = _ensure_control_group(body, side + 'Leg_ctl_grp')
+        if lower.endswith('_fk'):
+            return _ensure_control_group(leg, side + 'Leg_FK_grp')
+        if lower.endswith('_ik'):
+            ctl = _ensure_control_group(leg, side + 'Leg_IK_ctl_grp')
+            return _ensure_control_group(ctl, side + 'Leg_IK_grp')
+        return leg
+    if 'fingers' in lower:
+        arm = _ensure_control_group(base, side + 'arm_ctl_grp')
+        return _ensure_control_group(arm, side + 'finger_ctl_grp')
+    return _ensure_control_group(base, 'all_body_ctl_grp')
+
+
+def build(top, controls, size, system_root=None, skeleton_root=None):
+    # Snapshot first so newly created controls cannot influence source values.
+    transforms = {item['node']: cmds.xform(item['node'], q=True, ws=True, matrix=True) for item in controls}
+    cmds.undoInfo(openChunk=True, chunkName='Build Unconnected Controls')
+    succeeded = False
+    try:
+        parent = controls_parent(skeleton_root, system_root)
+        root = full_transform_path(cmds.createNode('transform', name=top, parent=parent))
+        cmds.createNode('transform', name='BASE_CONTROL_GRP', parent=root)
+        base = root + '|BASE_CONTROL_GRP'
+        spine_nodes = next((item.get('spine_curve_joints') for item in controls
+                            if item.get('spine_curve_joints')), None)
+        if spine_nodes:
+            spine_group = full_transform_path(cmds.createNode(
+                'transform', name='Spine_Spline_IK_grp', parent=base))
+            spine_curve = full_transform_path(cmds.createNode(
+                'transform', name='Spine_Spline_CRV', parent=spine_group))
+            fit_spine_curve(spine_curve, spine_nodes)
+        groups, created, placements, offsets = {}, {}, {}, {}
+        spine_constraint_nodes = {}
+        custom_parent_groups = {}
+        for item in controls:
+            area = item['area']
+            if area != 'GLOBAL' and area not in groups:
+                groups[area] = _control_area_group(base, area)
+            area_parent = root if area == 'GLOBAL' else groups[area]
+            if area.endswith('Leg_IK') and item.get('pv_role') != 'Leg':
+                area_parent = _ensure_control_group(area_parent, area[:2] + 'Leg_IK_ctl_grp')
+            parent = created.get(item['parent'], area_parent)
+            if item.get('parent_group'):
+                parent = custom_parent_groups[item['parent_group']]
+            name = item['name']
+            placement_name = item.get('placement_name',
+                                      name + ('_PLACEMENT_GRP' if area == 'GLOBAL' else '_placement'))
+            offset_name = item.get('offset_name',
+                                   name + ('_OFFSET_GRP' if area == 'GLOBAL' else '_offset'))
+            ctrl_name = item.get('ctrl_name', name + ('_CTL' if area == 'GLOBAL' else '_ctl'))
+            cmds.createNode('transform', name=placement_name, parent=parent)
+            placement = parent + '|' + placement_name
+            if 'pv_matrix' in item:
+                locator = cmds.spaceLocator(name='pvBuildTemp#')[0]
+                cmds.xform(locator, worldSpace=True, matrix=item['pv_matrix'])
+                cmds.matchTransform(placement, locator, position=True, rotation=True, scale=True)
+                cmds.delete(locator)
+            elif item['style'] == 'switch':
+                # Switch placement follows the skeleton position only. Its orientation
+                # stays world aligned so the XY switch face and labels remain readable.
+                cmds.xform(placement, worldSpace=True, rotation=(0, 0, 0))
+                cmds.xform(placement, worldSpace=True, translation=item['position'])
+            elif item.get('orientation_node'):
+                control_matrix = list(transforms[item['node']])
+                orientation_matrix = transforms[item['orientation_node']]
+                control_matrix[:12] = orientation_matrix[:12]
+                cmds.xform(placement, ws=True, matrix=control_matrix)
+            else:
+                cmds.xform(placement, ws=True, matrix=transforms[item['node']])
+            if 'position' in item and 'pv_matrix' not in item:
+                cmds.xform(placement, ws=True, translation=item['position'])
+            cmds.createNode('transform', name=offset_name, parent=placement)
+            offset_parent = placement
+            helper_name = None
+            if item.get('pv_role') == 'Leg':
+                helper_name = ('L_PV_Ankle_Ref' if name.startswith('L_') else 'R_ankle_PV_Ref')
+                offset_parent = _ensure_control_group(placement, helper_name)
+            offset = offset_parent + '|' + offset_name if helper_name else placement + '|' + offset_name
+            offsets[name] = offset
+            if helper_name:
+                cmds.parent(placement + '|' + offset_name, offset_parent, absolute=True)
+            cmds.createNode('transform', name=ctrl_name, parent=offset)
+            ctrl = offset + '|' + ctrl_name
+            if 'pv_matrix' in item:
+                make_pv_aim_shape(ctrl, item.get('pv_size', size))
+            elif area.endswith('FINGERS'):
+                make_lollipop(ctrl, item.get('finger_size', size))
+            else:
+                curve_size = size * item.get('shape_scale', 1.0)
+                if item['style'] == 'switch':
+                    curve_size = max(float(item.get('label_size', size)), 0.5) * 1.65
+                curve = make_curve(item['style'], item.get('finger_size', curve_size))
+                shapes = cmds.listRelatives(curve, shapes=True, fullPath=True) or []
+                for shape in shapes:
+                    cmds.parent(shape, ctrl, shape=True, relative=True)
+                cmds.delete(curve)
+                color_limb_curves(ctrl)
+            if item['style'] == 'switch':
+                # Keep the skeleton-driven placement, but counter the joint's local
+                # rotation on the shape transform so the switch face stays world YZ.
+                cmds.xform(ctrl, worldSpace=True, rotation=(0, 0, 0))
+                cmds.addAttr(ctrl, longName='IK_FK_Switch', attributeType='double', minValue=0, maxValue=1,
+                             defaultValue=1, keyable=True)
+                # Embed both label meshes here so this script builds the complete switch itself.
+                side = name[:2]
+                is_arm = 'Arm_' in name
+                limb_name = 'arm' if is_arm else 'Leg'
+                mesh_group_name = (side + 'arm_FK_IK_mesh' if is_arm
+                                   else side + '_Leg_FK_IK_Mesh')
+                mesh_group = full_transform_path(cmds.createNode(
+                    'transform', name=mesh_group_name, parent=placement))
+                # The switch placement is point-constrained to its hip FK control.
+                # Keep the label meshes in that same hierarchy so they travel with
+                # the switch instead of remaining behind under the limb area group.
+                label_scale = max(float(item.get('label_size', size)), 0.5)
+                stroke = label_scale * 0.14
+                letter_height = label_scale * 0.90
+                spacing = label_scale * 0.48
+                side_color = 9 if side == 'L_' else 21
+                for mode, word, center_x in (
+                        ('FK', 'FK', -label_scale * 0.48),
+                        ('IK', 'IK', label_scale * 0.48)):
+                    mesh_name = (side + 'arm_' + mode + '_Mesh' if is_arm else
+                                 side + '_' + mode + '_LEG_Mesh')
+                    label_mesh = full_transform_path(cmds.createNode(
+                        'transform', name=mesh_name, parent=mesh_group))
+                    for char_i, char in enumerate(word):
+                        letter_x = center_x + (char_i - (len(word) - 1) * 0.5) * spacing
+                        if char == 'F':
+                            strokes = [((letter_x, 0, 0), letter_height, 90),
+                                       ((letter_x + stroke * 0.15, letter_height * 0.42, 0),
+                                        spacing * 0.68, 0),
+                                       ((letter_x + stroke * 0.08, 0, 0), spacing * 0.52, 0)]
+                        elif char == 'I':
+                            strokes = [((letter_x, 0, 0), letter_height, 90),
+                                       ((letter_x, letter_height * 0.46, 0), spacing * 0.58, 0),
+                                       ((letter_x, -letter_height * 0.46, 0), spacing * 0.58, 0)]
+                        else:
+                            strokes = [((letter_x - stroke * 0.15, 0, 0), letter_height, 90),
+                                       ((letter_x + stroke * 0.08, letter_height * 0.18, 0),
+                                        letter_height * 0.58, 48),
+                                       ((letter_x + stroke * 0.08, -letter_height * 0.18, 0),
+                                        letter_height * 0.58, -48)]
+                        for stroke_i, (position, length, angle) in enumerate(strokes):
+                            bar = cmds.polyCube(
+                                name='{}_{}_stroke_{}_{}'.format(
+                                    mesh_name, mode, char_i + 1, stroke_i + 1),
+                                width=length, height=stroke, depth=stroke,
+                                constructionHistory=False)[0]
+                            bar = full_transform_path(cmds.parent(bar, mesh_group, relative=True)[0])
+                            cmds.setAttr(bar + '.translate', *position, type='double3')
+                            cmds.setAttr(bar + '.rotateZ', angle)
+                            cmds.makeIdentity(bar, apply=True, translate=True, rotate=True,
+                                              scale=True, normal=True)
+                            for mesh_shape in cmds.listRelatives(bar, shapes=True, fullPath=True,
+                                                                 type='mesh') or []:
+                                mesh_shape = cmds.parent(mesh_shape, label_mesh,
+                                                         shape=True, relative=True)[0]
+                                mesh_shape = cmds.rename(
+                                    mesh_shape, '{}Shape{}'.format(mesh_name, char_i * 3 + stroke_i + 1))
+                                cmds.setAttr(mesh_shape + '.overrideEnabled', 1)
+                                cmds.setAttr(mesh_shape + '.overrideColor', side_color)
+                            cmds.delete(bar)
+            created[name] = ctrl
+            placements[name] = placement
+            if item.get('creates_child_group'):
+                custom_parent_groups[item['creates_child_group']] = _ensure_control_group(
+                    offset, item['creates_child_group'])
+        # Recreate only the four spine FK joints present in CONTROLS_GRP.
+        # Each one receives the full world matrix of its matching skeleton joint.
+        source_nodes = {item['name']: item['node'] for item in controls}
+        spine_joint_specs = (
+            ('M_pelvis_FK_jnt', created.get('M_pelvis_FK'), 'M_pelvis_FK'),
+            ('M_spine_low_FK_jnt', custom_parent_groups.get('M_spine_ctl_grp'),
+             'M_spine_low_FK'),
+            ('M_spine_mid_FK_jnt', None, 'M_spine_middle_FK'),
+            ('M_chest_FK_jnt', created.get('M_chest_FK'), 'M_chest_FK'),
+        )
+        spine_joint_paths = {}
+        for joint_name, parent_node, source_name in spine_joint_specs:
+            source_node = source_nodes.get(source_name)
+            if source_node is None:
+                continue
+            if joint_name == 'M_spine_mid_FK_jnt':
+                parent_node = spine_joint_paths.get('M_spine_low_FK_jnt')
+            if not parent_node:
+                raise ValueError('Missing CONTROLS_GRP parent for ' + joint_name)
+            created_joint = cmds.createNode('joint', name=joint_name, parent=parent_node)
+            joint_path = (created_joint if '|' in created_joint
+                          else parent_node + '|' + created_joint)
+            matches = cmds.ls(joint_path, long=True, type='joint') or []
+            if len(matches) != 1:
+                raise ValueError('Could not resolve generated joint: ' + joint_name)
+            joint_path = matches[0]
+            source_matrix = transforms[source_node]
+            cmds.xform(joint_path, worldSpace=True, matrix=source_matrix)
+            matched_matrix = cmds.xform(joint_path, query=True, worldSpace=True, matrix=True)
+            if any(abs(a - b) > 1e-6 for a, b in zip(matched_matrix, source_matrix)):
+                raise ValueError('Full transform match failed for {} from {}'.format(
+                    joint_name, leaf(source_node)))
+            spine_joint_paths[joint_name] = joint_path
+        if spine_nodes:
+            pelvis_fk = spine_joint_paths.get('M_pelvis_FK_jnt')
+            chest_fk = spine_joint_paths.get('M_chest_FK_jnt')
+            if not pelvis_fk or not chest_fk:
+                raise ValueError('Spine spline requires both pelvis and chest FK joints.')
+            cmds.ikHandle(
+                name='Spine_Spline_IK_handle', solver='ikSplineSolver',
+                startJoint=spine_nodes[0], endEffector=spine_nodes[-1],
+                curve=spine_curve, createCurve=False, parentCurve=False,
+                simplifyCurve=False, rootOnCurve=True, snapCurve=False,
+                createRootAxis=False, rootTwistMode=False)
+            cmds.skinCluster(pelvis_fk, chest_fk, spine_curve,
+                             toSelectedBones=True, name='Spine_Spline_CRV_skinCluster')
+        for item in controls:
+            for kind, driver, skipped in item.get('constraints', []):
+                driver_names = driver if isinstance(driver, (list, tuple)) else [driver]
+                driver_nodes = [offsets[name.split(':', 1)[1]] if name.startswith('@offset:')
+                                else created[name] for name in driver_names]
+                args = driver_nodes + [placements[item['name']]]
+                driver_key = tuple(driver) if isinstance(driver, (list, tuple)) else driver
+                constraint_key = (kind, driver_key)
+                constraint_name = (item.get('constraint_names', {}).get(constraint_key)
+                                   if constraint_key else None)
+                kwargs = {'maintainOffset': True}
+                if constraint_name:
+                    kwargs['name'] = constraint_name
+                if kind == 'pointConstraint':
+                    kwargs['skip'] = skipped['translate']
+                    made_constraint = cmds.pointConstraint(*args, **kwargs)[0]
+                elif kind == 'orientConstraint':
+                    kwargs['skip'] = skipped.get('rotate', [])
+                    made_constraint = cmds.orientConstraint(*args, **kwargs)[0]
+                else:
+                    kwargs['skipTranslate'] = skipped['translate']
+                    kwargs['skipRotate'] = skipped['rotate']
+                    made_constraint = cmds.parentConstraint(*args, **kwargs)[0]
+                if item['name'] == 'M_pelvis_ctl':
+                    target_list = cmds.parentConstraint(made_constraint, query=True,
+                                                        targetList=True) or []
+                    if len(target_list) != 1 or leaf(target_list[0]) != 'M_cog_CTL':
+                        raise ValueError('M_pelvis_ctl_placement must follow only M_cog_CTL.')
+                if item['name'] == 'M_spine_low_FK' and kind == 'pointConstraint':
+                    cmds.parent(made_constraint, placements['M_spine_middle_FK'], absolute=True)
+                if item['name'] == 'M_pelvis_ctl' and kind == 'parentConstraint':
+                    spine_constraint_nodes['M_pelvis_ctl_placement_parentConstraint1'] = made_constraint
+                if item['name'] == 'M_upchest_FK' and kind == 'parentConstraint':
+                    spine_constraint_nodes['M_upchest_FK_placement_parentConstraint1'] = made_constraint
+                if item['name'].endswith('_hip_FK') and kind == 'parentConstraint':
+                    spine_constraint_nodes[item['name'] + '_placement_parentConstraint1'] = made_constraint
+                if item['name'].endswith('_hip_IK') and kind == 'parentConstraint':
+                    spine_constraint_nodes[item['name'] + '_placement_parentConstraint1'] = made_constraint
+                if item['name'] == 'M_spine_low_FK':
+                    suffix = 'pointConstraint1' if kind == 'pointConstraint' else 'orientConstraint1'
+                    spine_constraint_nodes['M_spine_low_FK_placement_' + suffix] = made_constraint
+        empty_spine_constraints = (
+            ('orientConstraint', 'M_spine_middle_FK_placement_orientConstraint1',
+             placements['M_spine_middle_FK']),
+            ('pointConstraint', 'M_spine_low_FK_jnt_pointConstraint1',
+             spine_joint_paths['M_spine_low_FK_jnt']),
+            ('orientConstraint', 'M_spine_low_FK_jnt_orientConstraint1',
+             spine_joint_paths['M_spine_low_FK_jnt']),
+            ('pointConstraint', 'M_spine_mid_FK_jnt_pointConstraint1',
+             spine_joint_paths['M_spine_mid_FK_jnt']),
+            ('orientConstraint', 'M_spine_mid_FK_jnt_orientConstraint1',
+             spine_joint_paths['M_spine_mid_FK_jnt']),
+        )
+        for constraint_type, constraint_name, parent in empty_spine_constraints:
+            spine_constraint_nodes[constraint_name] = cmds.createNode(
+                constraint_type, name=constraint_name, parent=parent)
+        # The reference keeps the PV reference helpers driven by their own
+        # ankle/PV target pair. This must be per control; do not accidentally
+        # use the final loop variable from empty_spine_constraints.
+        for item in controls:
+            if not item.get('pv_reference_targets'):
+                continue
+            side = item['name'][:2]
+            helper_name = 'L_PV_Ankle_Ref' if side == 'L_' else 'R_ankle_PV_Ref'
+            helper = placements[item['name']] + '|' + helper_name
+            targets = [created[name] for name in item['pv_reference_targets']]
+            cmds.pointConstraint(*targets, helper, maintainOffset=True)
+
+        # Fail the build if the spine graph differs from CONTROLS_GRP. These
+        # checks verify target order/count, the driven channels, and the DAG
+        # parent of the deliberately reparented low placement point constraint.
+        root_descendants = cmds.listRelatives(
+            root, allDescendents=True, fullPath=True) or []
+
+        def resolve_built_node(name, node_type=None):
+            logical = re.sub(r'\d+$', '', name)
+            candidates = [node for node in root_descendants + [root]
+                          if re.sub(r'\d+$', '', leaf(node)) == logical and
+                          (node_type is None or cmds.nodeType(node) == node_type)]
+            if len(candidates) != 1:
+                raise ValueError('Expected one {} under {}: {}'.format(
+                    node_type or 'node', root, name))
+            return candidates[0]
+
+        def verify_constraint(name, kind, expected_targets, destination, channels,
+                              expected_parent=None):
+            node = spine_constraint_nodes.get(name)
+            if not node or cmds.nodeType(node) != kind:
+                raise ValueError('Missing generated {}: {}; found {}'.format(
+                    kind, name, sorted(spine_constraint_nodes)))
+            query_command = getattr(cmds, kind)
+            actual_targets = query_command(node, query=True, targetList=True) or []
+            actual_targets = [re.sub(r'\d+$', '', leaf(target)) for target in actual_targets]
+            expected_targets = [re.sub(r'\d+$', '', target) for target in expected_targets]
+            if actual_targets != expected_targets:
+                raise ValueError('{} targets differ: expected {}, got {}'.format(
+                    name, expected_targets, actual_targets))
+            for channel in channels:
+                source_plug = node + '.' + channel
+                destination_node = resolve_built_node(leaf(destination))
+                destination_channel = channel.replace('constraintTranslate', 'translate').replace(
+                    'constraintRotate', 'rotate')
+                destination_plug = destination_node + '.' + destination_channel
+                if not cmds.isConnected(source_plug, destination_plug):
+                    raise ValueError('{} is not connected to {}'.format(
+                        source_plug, destination_plug))
+            if expected_parent:
+                parent = (cmds.listRelatives(node, parent=True, fullPath=True) or [None])[0]
+                expected_parent_node = resolve_built_node(expected_parent)
+                if parent != expected_parent_node:
+                    raise ValueError('{} must be parented under {}'.format(
+                        name, expected_parent))
+
+        verify_constraint(
+            'M_pelvis_ctl_placement_parentConstraint1', 'parentConstraint',
+            ['M_cog_CTL'], placements['M_pelvis_ctl'],
+            ['constraintTranslateX', 'constraintTranslateY', 'constraintTranslateZ',
+             'constraintRotateX', 'constraintRotateY', 'constraintRotateZ'])
+        if 'M_upchest_FK' in placements:
+            verify_constraint(
+                'M_upchest_FK_placement_parentConstraint1', 'parentConstraint',
+                ['M_chest_FK_ctl'], placements['M_upchest_FK'],
+                ['constraintTranslateX', 'constraintTranslateY', 'constraintTranslateZ',
+                 'constraintRotateX', 'constraintRotateY', 'constraintRotateZ'])
+        for side in ('L_', 'R_'):
+            for mode in ('FK', 'IK'):
+                name = side + 'hip_' + mode
+                if name in placements:
+                    verify_constraint(
+                        name + '_placement_parentConstraint1', 'parentConstraint',
+                        ['M_pelvis_FK_ctl'], placements[name],
+                        ['constraintTranslateX', 'constraintTranslateY', 'constraintTranslateZ',
+                         'constraintRotateX', 'constraintRotateY', 'constraintRotateZ'])
+        verify_constraint(
+            'M_spine_low_FK_placement_pointConstraint1', 'pointConstraint',
+            ['M_pelvis_FK_ctl', 'M_pelvis_FK_offset'], placements['M_spine_low_FK'],
+            ['constraintTranslateX', 'constraintTranslateY', 'constraintTranslateZ'],
+            expected_parent='M_spine_middle_FK_placement')
+        verify_constraint(
+            'M_spine_low_FK_placement_orientConstraint1', 'orientConstraint',
+            ['M_pelvis_FK_ctl', 'M_pelvis_FK_offset'], placements['M_spine_low_FK'],
+            ['constraintRotateX', 'constraintRotateY', 'constraintRotateZ'])
+        for empty_name, kind, parent_name in (
+                ('M_spine_middle_FK_placement_orientConstraint1',
+                 'orientConstraint', 'M_spine_middle_FK_placement'),
+                ('M_spine_low_FK_jnt_pointConstraint1', 'pointConstraint',
+                 'M_spine_low_FK_jnt'),
+                ('M_spine_low_FK_jnt_orientConstraint1', 'orientConstraint',
+                 'M_spine_low_FK_jnt'),
+                ('M_spine_mid_FK_jnt_pointConstraint1', 'pointConstraint',
+                 'M_spine_mid_FK_jnt'),
+                ('M_spine_mid_FK_jnt_orientConstraint1', 'orientConstraint',
+                 'M_spine_mid_FK_jnt')):
+            empty_node = spine_constraint_nodes.get(empty_name)
+            if not empty_node or cmds.nodeType(empty_node) != kind:
+                raise ValueError('Missing generated {}: {}'.format(kind, empty_name))
+            parent_node = resolve_built_node(parent_name)
+            actual_parent = (cmds.listRelatives(
+                empty_node, parent=True, fullPath=True) or [None])[0]
+            if actual_parent != parent_node:
+                raise ValueError('{} must be parented under {}'.format(
+                    empty_name, parent_name))
+            if cmds.listConnections(empty_node + '.target', source=True,
+                                    destination=False) or []:
+                raise ValueError('{} must remain targetless like CONTROLS_GRP'.format(
+                    empty_name))
+            if cmds.listConnections(empty_node, source=False,
+                                    destination=True) or []:
+                raise ValueError('{} must remain without driven outputs like CONTROLS_GRP'.format(
+                    empty_name))
+        if system_root:
+            for item in controls:
+                if not item.get('pv_role'):
+                    continue
+                side = item['name'][:2]
+                limb = item['pv_role']
+                if limb == 'Arm':
+                    # group2 stores the arm IK handle beneath wrist_IK_ctl;
+                    # its pole vector is wired after the handle is moved there.
+                    continue
+                handle = _target_rp_handle(system_root, side, limb)
+                desired = created[item['name']]
+                _ensure_pole_vector_constraint(
+                    desired, handle, side + limb + '_PV_poleVectorConstraint')
+        applied_groups = set()
+        arm_group_follow_parents = []
+        for item in controls:
+            for kind, driver, skipped in item.get('group_constraints', []):
+                key = (item['area'], kind, driver)
+                if key in applied_groups:
+                    continue
+                if kind == 'pointConstraint':
+                    cmds.pointConstraint(created[driver], groups[item['area']], maintainOffset=True, skip=skipped['translate'])
+                else:
+                    cmds.parentConstraint(created[driver], groups[item['area']], maintainOffset=True,
+                                          skipTranslate=skipped['translate'], skipRotate=skipped['rotate'])
+                applied_groups.add(key)
+        for item in controls:
+            for group_kind, side, driver in item.get('controller_group_constraints', []):
+                arm_group = base + '|' + side + 'arm_ctl_grp'
+                target = (arm_group if group_kind == 'arm' else
+                          arm_group + '|' + side + 'finger_ctl_grp')
+                if group_kind == 'arm':
+                    # Make the whole arm controller hierarchy inherit upper-body
+                    # motion directly through DAG parenting. A constraint here
+                    # can leave the nested controls visually behind when COG moves.
+                    arm_group_follow_parents.append((target, created[driver], side))
+                    for side_control in (side + 'sholder_FK',):
+                        shoulder_placement = placements.get(side_control)
+                        if not shoulder_placement or not shoulder_placement.startswith(target + '|'):
+                            raise ValueError(
+                                'Shoulder FK placement must inherit the upchest-following arm group: '
+                                + side_control)
+                    # Reference arm joints live under the upchest-following
+                    # controller group. Here they live under SYSTEM_GRP, so
+                    # give both system chains the same parent-space motion.
+                    for mode in ('FK', 'IK'):
+                        system_group = _resolve_descendant(
+                            system_root, side + 'Arm_' + mode + '_grp')
+                        if not system_group:
+                            raise ValueError('Missing arm system group: ' + side + 'Arm_' + mode + '_grp')
+                        for channel in ('translate', 'rotate'):
+                            for axis in 'XYZ':
+                                plug = system_group + '.' + channel + axis
+                                if cmds.getAttr(plug, lock=True) or cmds.connectionInfo(
+                                        plug, sourceFromDestination=True):
+                                    raise ValueError('Arm system follow target is locked or already driven: ' + plug)
+                        follow = cmds.parentConstraint(created[driver], system_group,
+                                                       maintainOffset=True)[0]
+                        _verify_constraint_binding(
+                            follow, 'parentConstraint', system_group, [created[driver]],
+                            {'translate': list('xyz'), 'rotate': list('xyz')})
+                else:
+                    constraint = cmds.parentConstraint(created[driver], target,
+                                                       maintainOffset=True)[0]
+                    _verify_constraint_binding(
+                        constraint, 'parentConstraint', target, [created[driver]],
+                        {'translate': list('xyz'), 'rotate': list('xyz')})
+            for target_name, driver_name in item.get('system_group_constraints', []):
+                candidates = ([node for node in
+                               (cmds.listRelatives(system_root, allDescendents=True,
+                                                   fullPath=True, type='transform') or [])
+                               if leaf(node).lower() == driver_name.lower()]
+                              if system_root else [])
+                if len(candidates) != 1:
+                    reason = 'missing' if not candidates else 'ambiguous'
+                    raise ValueError('{} SYSTEM_GRP source for {}'.format(
+                        reason.title(), driver_name))
+                target = (base + '|all_body_ctl_grp|' + target_name[:2] +
+                          'Leg_ctl_grp|' + target_name)
+                if not cmds.objExists(target):
+                    raise ValueError('Missing control target for system group constraint: ' + target)
+                made = cmds.parentConstraint(candidates[0], target,
+                                             maintainOffset=True)[0]
+                _verify_constraint_binding(
+                    made, 'parentConstraint', target, [candidates[0]],
+                    {'translate': list('xyz'), 'rotate': list('xyz')})
+        if system_root:
+            for item in controls:
+                for kind, source_name in item.get('system_node_constraints', []):
+                    source = _resolve_descendant(system_root, source_name)
+                    if not source:
+                        raise ValueError('Missing SYSTEM_GRP source for {}: {}'.format(
+                            item['name'], source_name))
+                    target = placements[item['name']]
+                    if kind == 'parentConstraint':
+                        cmds.parentConstraint(source, target, maintainOffset=True)
+                    elif kind == 'pointConstraint':
+                        cmds.pointConstraint(source, target, maintainOffset=True)
+                    elif kind == 'orientConstraint':
+                        cmds.orientConstraint(source, target, maintainOffset=True)
+                    else:
+                        raise ValueError('Unsupported system node constraint: ' + kind)
+                if item.get('constrains_system_group'):
+                    _parent_constraint_unlocking_target(
+                        created[item['name']], system_root, maintain_offset=True)
+            _connect_control_joint_constraints(controls, created, system_root, skeleton_root)
+            _connect_reference_ik_handlers(controls, created, system_root, skeleton_root)
+            switch_controls = {item['name']: created[item['name']] for item in controls
+                               if item['style'] == 'switch' and item['name'] in created}
+            if switch_controls:
+                connect_fk_ik_visibility(controls, switch_controls, placements, created,
+                                         system_root, root, skeleton_root)
+        for arm_group, upper_body_control, side in arm_group_follow_parents:
+            arm_group = cmds.parent(arm_group, upper_body_control, absolute=True)[0]
+            actual_parent = (cmds.listRelatives(
+                arm_group, parent=True, fullPath=True) or [None])[0]
+            if actual_parent != upper_body_control:
+                raise ValueError('{} arm controller group must inherit from {}'.format(
+                    side, leaf(upper_body_control)))
+        if 'M_neck_FK' in placements:
+            chest_control = created.get('M_chest_FK')
+            actual_parent = (cmds.listRelatives(
+                placements['M_neck_FK'], parent=True, fullPath=True) or [None])[0]
+            if not chest_control or actual_parent != chest_control:
+                raise ValueError('M_neck_FK placement must inherit from M_chest_FK.')
+        succeeded = True
+    except Exception:
+        cmds.undoInfo(closeChunk=True)
+        cmds.undo()
+        raise
+    finally:
+        if succeeded:
+            cmds.undoInfo(closeChunk=True)
+    return root
+
+
+def _resolve_descendant(root, reference):
+    if not root:
+        return None
+    root = root_path(root)
+    candidates = [root] + (cmds.listRelatives(root, allDescendents=True,
+                                              fullPath=True) or [])
+    exact = [node for node in candidates if node == reference]
+    if len(exact) == 1:
+        return exact[0]
+    matches = [node for node in candidates if leaf(node).lower() == leaf(reference).lower()]
+    if len(matches) > 1:
+        # Prefer a matching DAG path suffix when the captured root changed.
+        suffix = reference.lstrip('|')
+        matches = [node for node in matches if node.endswith('|' + suffix)]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _verify_constraint_binding(constraint, kind, destination, expected_targets, axes):
+    command = getattr(cmds, kind)
+    actual_targets = command(constraint, query=True, targetList=True) or []
+    canonical = lambda node: (cmds.ls(node, long=True) or [node])[0]
+    if [canonical(node) for node in actual_targets] != [
+            canonical(node) for node in expected_targets]:
+        raise ValueError('{} target mismatch: expected {}, got {}'.format(
+            constraint, expected_targets, actual_targets))
+    supported = {'parentConstraint': ('translate', 'rotate'),
+                 'pointConstraint': ('translate',),
+                 'orientConstraint': ('rotate',)}[kind]
+    for channel in supported:
+        output = 'constraintTranslate' if channel == 'translate' else 'constraintRotate'
+        enabled = set(axes.get(channel, ()))
+        for axis in 'xyz':
+            plug = destination + '.' + channel + axis.upper()
+            source = cmds.connectionInfo(plug, sourceFromDestination=True)
+            source_node = source.split('.', 1)[0] if source else ''
+            from_constraint = bool(source_node) and canonical(source_node) == canonical(constraint)
+            if (axis in enabled) != from_constraint:
+                raise ValueError('{} {}{} binding mismatch on {}'.format(
+                    constraint, channel, axis.upper(), destination))
+            if from_constraint and not cmds.isConnected(
+                    constraint + '.' + output + axis.upper(), plug):
+                raise ValueError('{} output plug is not connected to {}'.format(
+                    constraint, plug))
+
+
+def _connect_control_joint_constraints(controls, created, system_root, skeleton_root):
+    """Connect animator controls to their matching system and driver joints."""
+    for item in controls:
+        control = created.get(item['name'])
+        if not control:
+            continue
+        system_fk_joint = item.get('system_fk_joint')
+        if system_fk_joint:
+            joint = _resolve_descendant(system_root, system_fk_joint)
+            if not joint:
+                raise ValueError('Missing SYSTEM_GRP FK joint for {}: {}'.format(
+                    item['name'], leaf(system_fk_joint)))
+            made = cmds.parentConstraint(control, joint, maintainOffset=True)[0]
+            _verify_constraint_binding(
+                made, 'parentConstraint', joint, [control],
+                {'translate': list('xyz'), 'rotate': list('xyz')})
+        system_ik_joint = item.get('system_ik_joint')
+        if system_ik_joint and item['name'].lower().endswith('hip_ik'):
+            joint = _resolve_descendant(system_root, system_ik_joint)
+            if not joint:
+                raise ValueError('Missing SYSTEM_GRP IK hip joint for {}: {}'.format(
+                    item['name'], leaf(system_ik_joint)))
+            # In IK mode the hip root follows COG translation, while COG
+            # rotation must not rotate the IK leg chain.
+            made = cmds.pointConstraint(control, joint, maintainOffset=True)[0]
+            _verify_constraint_binding(made, 'pointConstraint', joint, [control],
+                                       {'translate': list('xyz')})
+        for kind, driver_joint_ref in item.get('driver_constraints', []):
+            driver_joint = _resolve_descendant(skeleton_root, driver_joint_ref)
+            if not driver_joint:
+                raise ValueError('Missing SKELETON_GRP joint for {}: {}'.format(
+                    item['name'], leaf(driver_joint_ref)))
+            if kind == 'pointConstraint':
+                made = cmds.pointConstraint(control, driver_joint, maintainOffset=True)[0]
+                _verify_constraint_binding(made, kind, driver_joint, [control],
+                                           {'translate': list('xyz')})
+            elif kind == 'orientConstraint':
+                made = cmds.orientConstraint(control, driver_joint, maintainOffset=True)[0]
+                _verify_constraint_binding(made, kind, driver_joint, [control],
+                                           {'rotate': list('xyz')})
+            elif kind == 'parentConstraint':
+                made = cmds.parentConstraint(control, driver_joint, maintainOffset=True)[0]
+                _verify_constraint_binding(
+                    made, kind, driver_joint, [control],
+                    {'translate': list('xyz'), 'rotate': list('xyz')})
+            else:
+                raise ValueError('Unsupported driver constraint {} for {}'.format(
+                    kind, item['name']))
+
+
+def _connect_driver_blends(controls, switch_controls, created, system_root, skeleton_root):
+    reverse_nodes = {}
+    for item in controls:
+        switch = switch_controls.get(item['name'])
+        if not switch:
+            continue
+        if not cmds.attributeQuery('IK_FK_Switch', node=switch, exists=True):
+            cmds.addAttr(switch, longName='IK_FK_Switch', attributeType='double',
+                         minValue=0, maxValue=1, defaultValue=1, keyable=True)
+        for link in item.get('joint_blend_links', []):
+            driver = _resolve_descendant(skeleton_root, link['driver'])
+            fk = _resolve_descendant(system_root, link['fk']) if link.get('fk') else None
+            ik = _resolve_descendant(system_root, link['ik']) if link.get('ik') else None
+            if not driver or not (fk or ik):
+                raise ValueError('Could not resolve driver blend nodes: {}'.format(link))
+            targets = {'FK': fk, 'IK': ik}
+            target_modes = [mode for mode in link['order'] if targets.get(mode)]
+            ordered = [targets[mode] for mode in target_modes]
+            if not ordered:
+                continue
+            axes = link.get('axes', {'translate': list('xyz'), 'rotate': list('xyz')})
+            skipped_rotate = [axis for axis in 'xyz' if axis not in axes.get('rotate', list('xyz'))]
+            constraint_options = {'maintainOffset': True}
+            if skipped_rotate:
+                constraint_options['skipRotate'] = skipped_rotate
+            constraint = cmds.parentConstraint(
+                *ordered, driver, **constraint_options)[0]
+            aliases = cmds.parentConstraint(constraint, query=True, weightAliasList=True) or []
+            target_list = cmds.parentConstraint(constraint, query=True, targetList=True) or []
+            if [leaf(node) for node in target_list] != [leaf(node) for node in ordered]:
+                raise ValueError('FK/IK blend target order differs for {}'.format(leaf(driver)))
+            for mode, target in zip(target_modes, ordered):
+                if mode == 'IK':
+                    source = switch + '.IK_FK_Switch'
+                else:
+                    key = item['name']
+                    reverse = reverse_nodes.get(key)
+                    if not reverse:
+                        reverse = cmds.createNode('reverse', name=leaf(switch) + '_FK_weight_REV')
+                        cmds.connectAttr(switch + '.IK_FK_Switch', reverse + '.inputX')
+                        reverse_nodes[key] = reverse
+                    source = reverse + '.outputX'
+                target_index = next((i for i, node in enumerate(target_list)
+                                     if leaf(node).lower() == leaf(target).lower()), None)
+                if target_index is None or target_index >= len(aliases):
+                    raise ValueError('Constraint target order could not be verified for {}: {}'.format(
+                        constraint, target))
+                cmds.connectAttr(source, constraint + '.' + aliases[target_index], force=True)
+                actual_weight_source = cmds.connectionInfo(
+                    constraint + '.' + aliases[target_index], sourceFromDestination=True)
+                actual_parts = actual_weight_source.rsplit('.', 1) if actual_weight_source else []
+                expected_parts = source.rsplit('.', 1)
+                actual_node = ((cmds.ls(actual_parts[0], long=True) or [actual_parts[0]])[0]
+                               if actual_parts else '')
+                expected_node = (cmds.ls(expected_parts[0], long=True) or
+                                 [expected_parts[0]])[0]
+                if (not actual_parts or actual_node != expected_node or
+                        actual_parts[1] != expected_parts[1]):
+                    raise ValueError('FK/IK weight link failed for {} target {}'.format(
+                        leaf(driver), leaf(target)))
+            _verify_constraint_binding(constraint, 'parentConstraint', driver,
+                                       ordered, axes)
+
+
+def _connect_reference_ik_handlers(controls, created, system_root, skeleton_root):
+    """Restore the IK handler and reverse-foot links represented in group2."""
+    planned = {item['name']: item for item in controls}
+    for side in ('L_', 'R_'):
+        # A complete foot control set must not be reported as built if any
+        # part of its reference reverse-foot graph is absent or ambiguous.
+        if all(created.get(side + name) for name in ('ankle_IK', 'foot_roll_IK', 'ball_IK')):
+            required = (side + 'root_rev_jnt', side + 'heel_rev_jnt',
+                        side + 'ball_rev_jnt', side + 'toe_target_jnt',
+                        side + 'Leg_Ball_SC_IKH', side + 'Leg_Toe_SC_IKH')
+            missing = [name for name in required if not _resolve_descendant(system_root, name)]
+            if missing:
+                raise ValueError('Missing or ambiguous {} foot rig nodes under {}: {}'.format(
+                    side, system_root, ', '.join(missing)))
+        arm_wrist = created.get(side + 'wrist_IK')
+        arm_pv = created.get(side + 'elbow_IK')
+        if arm_wrist and arm_pv:
+            arm_handle = _ensure_arm_rp_handle(system_root, side)
+            arm_handle = cmds.parent(arm_handle, arm_wrist, absolute=True)[0]
+            arm_handle = cmds.rename(arm_handle, side + 'Arm_RP_IK_handler')
+            _ensure_pole_vector_constraint(
+                arm_pv, arm_handle,
+                side + 'Arm_RP_IK_handler_poleVectorConstraint1')
+
+        for limb, control_name in (('Leg', side + 'foot_roll_IK'),):
+            if control_name not in created:
+                continue
+            handle = _target_rp_handle(system_root, side, limb)
+            existing = _constraints_on_target(handle, 'parentConstraint')
+            for node in existing:
+                cmds.delete(node)
+            cmds.parentConstraint(created[control_name], handle, maintainOffset=True)
+
+        ankle_control = created.get(side + 'ankle_IK')
+        reverse_root = _resolve_descendant(system_root, side + 'root_rev_jnt')
+        if ankle_control and reverse_root:
+            for kind in ('pointConstraint', 'orientConstraint'):
+                existing = _constraints_on_target(reverse_root, kind)
+                for node in existing:
+                    cmds.delete(node)
+                if kind == 'pointConstraint':
+                    cmds.pointConstraint(ankle_control, reverse_root, maintainOffset=True)
+                else:
+                    cmds.orientConstraint(ankle_control, reverse_root, maintainOffset=True,
+                                          skip='x')
+
+        heel = _resolve_descendant(system_root, side + 'heel_rev_jnt')
+        if ankle_control and heel:
+            _connect_reference_heel_roll(ankle_control, heel)
+
+        ball_handler = _resolve_descendant(system_root, side + 'Leg_Ball_SC_IKH')
+        ball_reverse = _resolve_descendant(system_root, side + 'ball_rev_jnt')
+        if ball_handler and ball_reverse:
+            for node in _constraints_on_target(ball_handler, 'parentConstraint'):
+                cmds.delete(node)
+            cmds.parentConstraint(ball_reverse, ball_handler, maintainOffset=True)
+
+        toe_handler = _resolve_descendant(system_root, side + 'Leg_Toe_SC_IKH')
+        toe_target = _resolve_descendant(system_root, side + 'toe_target_jnt')
+        ball_group_item = planned.get(side + 'ball_IK')
+        ball_group = (created.get(side + 'ball_IK') if ball_group_item else None)
+        if toe_handler and toe_target and ball_group:
+            for node in _constraints_on_target(toe_handler, 'parentConstraint'):
+                cmds.delete(node)
+            constraint = cmds.parentConstraint(toe_target, ball_group, toe_handler,
+                                              maintainOffset=True)[0]
+            aliases = cmds.parentConstraint(constraint, query=True,
+                                            weightAliasList=True) or []
+            if len(aliases) != 2:
+                raise ValueError('Expected two targets on {} toe handler'.format(side))
+            cmds.setAttr(constraint + '.' + aliases[0], 3.0)
+            cmds.setAttr(constraint + '.' + aliases[1], 1.0)
+
+
+def _connect_reference_heel_roll(ankle_control, heel):
+    """Restore group2's ankle-to-heel driven key without replacing inputs."""
+    driver, destination = ankle_control + '.rotateX', heel + '.rotateX'
+    incoming = cmds.listConnections(destination, source=True, destination=False,
+                                    plugs=True) or []
+    if incoming:
+        raise ValueError('Heel rotation already has an input: {} <- {}'.format(destination, incoming))
+    for driver_value, value in ((-45.0, -45.0), (0.0, 0.0), (45.0, 0.0)):
+        cmds.setDrivenKeyframe(destination, currentDriver=driver, driverValue=driver_value,
+                               value=value, inTangentType='auto', outTangentType='auto',
+                               insertBlend=False)
+    curves = cmds.listConnections(destination, source=True, destination=False,
+                                  type='animCurve', skipConversionNodes=True) or []
+    if len(curves) != 1:
+        raise ValueError('Expected one heel driven-key curve for {}'.format(destination))
+    cmds.keyTangent(curves[0], edit=True, weightedTangents=False)
+
+
+def _constraints_on_target(target, constraint_type):
+    children = cmds.listRelatives(target, children=True, fullPath=True) or []
+    connections = cmds.listConnections(target) or []
+    candidates = list(dict.fromkeys(children + connections))
+    found, seen = [], set()
+    for node in candidates:
+        if cmds.nodeType(node) != constraint_type or leaf(node).lower() in seen:
+            continue
+        seen.add(leaf(node).lower())
+        found.append(node)
+    return found
+
+
+def _ensure_pole_vector_constraint(target, handle, name):
+    """Keep the intended PV target on a handle and return Maya's actual node name."""
+    existing = _constraints_on_target(handle, 'poleVectorConstraint')
+    for constraint in existing:
+        targets = cmds.poleVectorConstraint(constraint, query=True, targetList=True) or []
+        if len(targets) == 1 and leaf(targets[0]).lower() == leaf(target).lower():
+            return constraint
+        cmds.delete(constraint)
+    made = cmds.poleVectorConstraint(target, handle, name=name) or []
+    if not made:
+        raise RuntimeError('Maya did not return a poleVectorConstraint for ' + name)
+    return made[0]
+
+
+def _parent_constraint_unlocking_target(source, target, maintain_offset=True):
+    """Constrain a reference group that has locked transform channels."""
+    existing_by_type = {kind: _constraints_on_target(target, kind)
+                        for kind in ('parentConstraint', 'pointConstraint',
+                                     'orientConstraint')}
+    existing = list(dict.fromkeys(node for nodes in existing_by_type.values()
+                                  for node in nodes))
+    matching_parent = None
+    for constraint in existing_by_type['parentConstraint']:
+        targets = cmds.parentConstraint(constraint, query=True, targetList=True) or []
+        if len(targets) == 1 and leaf(targets[0]).lower() == leaf(source).lower():
+            matching_parent = constraint
+            break
+    if matching_parent and len(existing) == 1:
+        return matching_parent
+    for constraint in existing:
+        cmds.delete(constraint)
+
+    plugs = [target + '.' + channel + axis
+             for channel in ('translate', 'rotate') for axis in 'XYZ']
+    locked = {plug: bool(cmds.getAttr(plug, lock=True)) for plug in plugs}
+    for plug, was_locked in locked.items():
+        if was_locked:
+            incoming = cmds.connectionInfo(plug, sourceFromDestination=True)
+            if incoming:
+                source_node = incoming.split('.', 1)[0]
+                if cmds.nodeType(source_node) not in (
+                        'parentConstraint', 'pointConstraint', 'orientConstraint'):
+                    raise ValueError('Cannot replace non-constraint input on locked group channel: ' + plug)
+            cmds.setAttr(plug, lock=False)
+    try:
+        return cmds.parentConstraint(source, target, maintainOffset=maintain_offset)[0]
+    finally:
+        for plug, was_locked in locked.items():
+            if was_locked:
+                cmds.setAttr(plug, lock=True)
+
+
+def connect_fk_ik_visibility(controls, switch_controls, placement_by_name, created,
+                             system_root, controls_root, skeleton_root=None):
+    """Connect matching controls, joints, and FK/IK meshes to each switch."""
+    system_root = root_path(system_root)
+    system_nodes = [system_root] + (cmds.listRelatives(system_root, allDescendents=True,
+                                                        fullPath=True, type='transform') or [])
+    controls_root = root_path(controls_root)
+    control_nodes = [controls_root] + (cmds.listRelatives(controls_root, allDescendents=True,
+                                                          fullPath=True, type='transform') or [])
+    for item in controls:
+        match = re.match(r'^([LR]_) (Arm|Leg)_IK_FK_switch$', item['name'], re.I | re.X)
+        if not match:
+            continue
+        side, limb = match.groups()
+        switch = switch_controls.get(item['name'])
+        if not switch:
+            raise ValueError('FK/IK switch controller was not built: ' + item['name'])
+        if not cmds.attributeQuery('IK_FK_Switch', node=switch, exists=True):
+            cmds.addAttr(switch, longName='IK_FK_Switch', attributeType='double', minValue=0,
+                         maxValue=1, defaultValue=1, keyable=True)
+        groups = {}
+        for mode in ('FK', 'IK'):
+            expected = (side + limb + '_' + mode + '_grp').lower()
+            matches = [node for node in system_nodes if leaf(node).lower() == expected]
+            if len(matches) > 1:
+                raise ValueError('Multiple matching joint groups: ' + expected)
+            if matches:
+                groups[mode] = matches[0]
+        if set(groups) != {'FK', 'IK'}:
+            missing = sorted({'FK', 'IK'} - set(groups))
+            raise ValueError('Missing matching {} joint group(s) for {}'.format(', '.join(missing), item['name']))
+        control_groups = {}
+        for mode in ('FK', 'IK'):
+            expected = (side + limb + '_' + mode + '_controls_grp').lower()
+            matches = [node for node in control_nodes if leaf(node).lower() == expected]
+            if len(matches) > 1:
+                raise ValueError('Multiple matching control groups: ' + expected)
+            if matches:
+                control_groups[mode] = matches
+            else:
+                # If no named mode group exists, drive the generated placements directly.
+                placements = [placement_by_name[candidate['name']] for candidate in controls
+                              if candidate['area'].lower() == (side + limb + '_' + mode).lower()
+                              and candidate['name'] in placement_by_name]
+                if not placements:
+                    raise ValueError('No matching control group or placements for ' + expected)
+                control_groups[mode] = placements
+        mesh_groups = {'FK': [], 'IK': []}
+        for mode in ('FK', 'IK'):
+            # The standalone builder creates these polygon meshes from embedded bars.
+            for node in control_nodes:
+                name = leaf(node)
+                if (name.lower().startswith(side.lower()) and limb.lower() in name.lower()
+                        and named_fk_ik_mode(name, mode)
+                        and (cmds.listRelatives(node, shapes=True, fullPath=True,
+                                                noIntermediate=True, type='mesh') or [])):
+                    mesh_groups[mode].append(node)
+            mesh_groups[mode] = list(dict.fromkeys(mesh_groups[mode]))
+        destinations = {
+            mode: list(dict.fromkeys([groups[mode]] + control_groups[mode] + mesh_groups[mode]))
+            for mode in ('FK', 'IK')}
+        for mode in ('FK', 'IK'):
+            for node in destinations[mode]:
+                driven = node + '.visibility'
+                if cmds.connectionInfo(driven, sourceFromDestination=True):
+                    raise ValueError('Visibility is already connected for ' + driven)
+        reverse = cmds.createNode('reverse', name=leaf(switch) + '_FK_visibility_REV')
+        cmds.connectAttr(switch + '.IK_FK_Switch', reverse + '.inputX')
+        for node in destinations['FK']:
+            cmds.connectAttr(reverse + '.outputX', node + '.visibility')
+        for node in destinations['IK']:
+            cmds.connectAttr(switch + '.IK_FK_Switch', node + '.visibility')
+    if skeleton_root:
+        _connect_driver_blends(controls, switch_controls, created, system_root, skeleton_root)
+
+
+
+
+
+
+
+
+class Dialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('mcaStandaloneControlsBuilderDialog')
+        self.setWindowTitle('Standalone Controls Builder - Embedded Shapes and PV Hierarchy')
+        self.resize(820, 550)
+        layout = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+        layout.addLayout(form)
+        self.fields = {}
+        for key, title in (('skeleton', 'Skeleton group'), ('system', 'Target system group')):
+            row = QtWidgets.QHBoxLayout()
+            field = QtWidgets.QLineEdit()
+            field.setReadOnly(True)
+            self.fields[key] = field
+            button = QtWidgets.QPushButton('Load selected')
+            button.clicked.connect(lambda checked=False, k=key: self.load(k))
+            row.addWidget(field)
+            row.addWidget(button)
+            form.addRow(title, row)
+        self.prefix = QtWidgets.QLineEdit()
+        self.prefix.setPlaceholderText('Optional; blank creates CONTROLS_GRP')
+        self.suffix = QtWidgets.QLineEdit('_drv_jnt')
+        self.size = QtWidgets.QDoubleSpinBox()
+        self.size.setRange(0.001, 100000)
+        self.size.setValue(1.0)
+        self.switch_distance = QtWidgets.QDoubleSpinBox()
+        self.switch_distance.setRange(0.01, 10)
+        self.switch_distance.setSingleStep(0.05)
+        self.switch_distance.setValue(0.35)
+        form.addRow('Top group prefix', self.prefix)
+        form.addRow('Skeleton suffix', self.suffix)
+        form.addRow('Control curve size', self.size)
+        form.addRow('Switch distance / limb length', self.switch_distance)
+        layout.addWidget(QtWidgets.QLabel(
+            'Standalone builder: controller hierarchy and procedural curve shapes are defined in this script. '
+            'The controls group is created beside the selected skeleton and system groups. '
+            'Twist and roll joint systems are excluded.'))
+        self.output = QtWidgets.QPlainTextEdit()
+        self.output.setReadOnly(True)
+        layout.addWidget(self.output)
+        row = QtWidgets.QHBoxLayout()
+        layout.addLayout(row)
+        for title, callback in (('Preview', self.preview), ('Build controls', self.create),
+                                ('Close', self.close)):
+            button = QtWidgets.QPushButton(title)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+        for role, path in default_group_paths().items():
+            self.fields[role].setText(path)
+        self.load_pair()
+    def load_pair(self):
+        selection = cmds.ls(selection=True, long=True, type='transform') or []
+        if len(selection) == 2:
+            skeleton = [n for n in selection if 'skeleton' in leaf(n).lower()]
+            system = [n for n in selection if 'system' in leaf(n).lower()]
+            if len(skeleton) == len(system) == 1 and skeleton[0] != system[0]:
+                self.fields['skeleton'].setText(skeleton[0])
+                self.fields['system'].setText(system[0])
+
+    def load(self, key):
+        selection = cmds.ls(selection=True, long=True, type='transform') or []
+        if len(selection) != 1:
+            QtWidgets.QMessageBox.warning(self, 'Selection', 'Select exactly one transform group.')
+            return
+        self.fields[key].setText(selection[0])
+    def get_plan(self):
+        top, controls, pivots = plan(self.fields['skeleton'].text(), self.fields['system'].text(),
+                                    self.suffix.text().strip(), self.prefix.text().strip(), 0.5,
+                                    self.switch_distance.value())
+        set_switch_relationships(controls)
+        return top, controls, pivots
+
+    def preview(self):
+        try:
+            top, controls, pivots = self.get_plan()
+            rows = [top, '{} controls'.format(len(controls)),
+                    'Controls parent: ' + controls_parent(self.fields['skeleton'].text(), self.fields['system'].text()),
+                    'PV controllers: ' + ', '.join(item['name'] for item in controls if 'pv_matrix' in item),
+                    'Embedded hierarchy templates: arm FK/IK, leg FK/IK, body, fingers and global controls',
+                    'No reference controller group will be read.']
+            rows.extend('{} / {} -> {}{}'.format(
+                item['area'], item['name'], item['parent'] or 'area root',
+                ' [embedded PV curve]' if 'pv_matrix' in item else ' [embedded {} curve]'.format(item['style']))
+                for item in controls)
+            self.output.setPlainText('\n'.join(rows))
+        except Exception as exc:
+            self.output.clear()
+            QtWidgets.QMessageBox.warning(self, 'Preview', str(exc))
+
+    def create(self):
+        try:
+            top, controls, _ = self.get_plan()
+            result = build(top, controls, self.size.value(), self.fields['system'].text(),
+                           self.fields['skeleton'].text())
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, 'Build stopped', str(exc))
+            return
+        pv_names = [item['name'] for item in controls if 'pv_matrix' in item]
+        message = 'Created {} standalone controls under {}.\n'.format(len(controls), result)
+        message += 'Arm PV control names are elbow_IK_ctl: ' + ', '.join(
+            name + '_ctl' for name in pv_names if 'Arm' not in name and 'Leg' not in name)
+        message += '\nLeg PV hierarchy includes placement > ankle reference > offset > ctl.\nUndo: Ctrl+Z.'
+        QtWidgets.QMessageBox.information(self, 'Complete', message)
+
+
+_dialog = None
+
+
+def show():
+    global _dialog
+    if _dialog is not None:
+        _dialog.close()
+        _dialog.deleteLater()
+    ptr = OpenMayaUI.MQtUtil.mainWindow()
+    parent = wrapInstance(int(ptr), QtWidgets.QWidget) if ptr else None
+    if parent:
+        for old in parent.findChildren(QtWidgets.QDialog):
+            if (old.objectName() in ('mcaBuildControlsSceneReferenceDialog', 'mcaStandaloneControlsBuilderDialog') or
+                    old.windowTitle().startswith(('Build Controls from Scene Reference', 'Standalone Controls Builder'))):
+                old.close()
+                old.deleteLater()
+    _dialog = Dialog(parent)
+    _dialog.show()
+    return _dialog
+
+
+if __name__ == '__main__':
+    show()
