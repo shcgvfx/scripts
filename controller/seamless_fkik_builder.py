@@ -2216,12 +2216,9 @@ def seamless_create_global_buttons(parent, size, position=(0.0, 0.0, 0.0)):
     size = max(float(size), 0.001)
     result = {}
     for action, sign in (('RESET_ALL', -1), ('BOOKMARK', 1)):
-        button = cmds.createNode('transform', name='M_Global_' + action + '_Mesh')
+        button = cmds.createNode('transform', name='M_Global_' + action + '_Mesh', parent=parent)
         button = full_transform_path(button)
         cmds.xform(button, worldSpace=True, translation=position)
-        if parent:
-            button = cmds.parent(button, parent, absolute=True)[0]
-            button = full_transform_path(button)
         cmds.move(sign * size * 0.65, size * 0.35, 0, button, relative=True, objectSpace=True)
         strokes = [(-0.22, 0, 1.0, 90), (0, 0.45, 0.44, 0),
                    (0, 0, 0.44, 0), (0.22, 0.23, 0.44, 90)]
@@ -2352,6 +2349,8 @@ def seamless_upgrade_v1(root, old_metadata):
     global_ids = [names[name] for name in global_names if name in names]
     if len(global_ids) != len(global_names):
         raise ValueError('Cannot identify all global controls on this older rig; rebuild it.')
+    new_head = next((identifier for identifier in controls
+                     if leaf(paths[identifier]).lower() == 'm_neck_fk_ctl'), None)
     old_buttons = []
     for limb in metadata['limbs']:
         match = re.match(r'^([LR]_)(Arm|Leg)_IK_FK_switch$', limb['name'])
@@ -2379,20 +2378,16 @@ def seamless_upgrade_v1(root, old_metadata):
     cmds.undoInfo(openChunk=True, chunkName='Upgrade Seamless FKIK Buttons')
     changed = False
     try:
-        parent = paths[global_ids[-1]]
         button_parent = cmds.createNode('transform', name='seamlessGlobalButtons#', parent=root)
         changed = True
-        head_control = next((identifier for identifier in controls
-                             if leaf(paths[identifier]).lower() == 'm_neck_fk_ctl'), None)
-        head_position = (cmds.exactWorldBoundingBox(paths[head_control])
-                         if head_control else None)
+        head_position = cmds.exactWorldBoundingBox(paths[new_head]) if new_head else None
         if head_position:
             bounds = head_position
             button_position = ((bounds[0] + bounds[3]) * 0.5,
                                bounds[4] + max(1.0, (bounds[4] - bounds[1]) * 0.12),
                                (bounds[2] + bounds[5]) * 0.5)
         else:
-            button_position = cmds.xform(parent, query=True, worldSpace=True, translation=True)
+            button_position = cmds.xform(root, query=True, worldSpace=True, translation=True)
         new_buttons = seamless_create_global_buttons(button_parent, 1.0, button_position)
         for plug in old_buttons:
             cmds.setAttr(plug, 0)
