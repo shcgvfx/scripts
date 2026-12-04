@@ -501,6 +501,38 @@ class RigMetadataTests(unittest.TestCase):
 
 
 class ActivationTests(unittest.TestCase):
+    def test_activation_repositions_saved_buttons_above_neck_control(self):
+        class Cmds:
+            def __init__(self): self.moved = []
+            def ls(self, pattern, **kwargs): return ['|rig.mcaSeamlessRig']
+            def getAttr(self, plug):
+                return json.dumps({'version': 2, 'controls': ['neck'], 'limbs': [],
+                                   'global_buttons': {'RESET_ALL': 'reset', 'BOOKMARK': 'bookmark'}})
+            def xform(self, node, **kwargs):
+                if 'translation' in kwargs: self.moved.append((node, kwargs['translation']))
+                return [0, 0, 0]
+            def exactWorldBoundingBox(self, node):
+                self.head = node
+                return [-1, 0, -2, 1, 10, 2]
+        class Dispatcher:
+            def __init__(self, handler): pass
+            def register(self, *args): pass
+            def start(self): pass
+        cmds = Cmds()
+        ns = load_functions('seamless_activate', '_seamless_reposition_global_buttons',
+                            cmds=cmds, json=json,
+                            SeamlessMeshClickDispatcher=Dispatcher,
+                            seamless_execute_action=lambda *args: None,
+                            _seamless_uuid=lambda node: 'root-id',
+                            _seamless_node=lambda identifier: {'neck': '|rig|M_neck_FK_ctl',
+                                                               'reset': '|rig|reset',
+                                                               'bookmark': '|rig|bookmark'}[identifier],
+                            leaf=lambda node: node.rsplit('|', 1)[-1])
+        ns['seamless_activate']()
+        self.assertEqual(cmds.head, '|rig|M_neck_FK_ctl')
+        self.assertEqual(cmds.moved, [('|rig|reset', (0.0, 11.2, 0.0)),
+                                      ('|rig|bookmark', (0.0, 11.2, 0.0))])
+
     def test_discovers_rigs_from_attribute_plugs(self):
         class Cmds:
             def ls(self, pattern, **kwargs):
@@ -513,20 +545,30 @@ class ActivationTests(unittest.TestCase):
                     raise AssertionError('Expected a node attribute: ' + plug)
                 return json.dumps({'version': 2, 'limbs': [{'buttons': {'FK': 'button'}}],
                                    'global_buttons': {'RESET_ALL': 'reset', 'BOOKMARK': 'bookmark'}})
+            def exactWorldBoundingBox(self, node): return [0, 0, 0, 2, 5, 2]
+            def xform(self, node, **kwargs):
+                if kwargs.get('translation') is not None:
+                    self.moved.append((node, kwargs['translation']))
+                return [0, 0, 0]
         class Dispatcher:
             def __init__(self, handler): self.actions = []
             def register(self, node, action): self.actions.append((node, action))
             def start(self): pass
         cmds = Cmds()
-        namespace = load_functions('seamless_activate', cmds=cmds, json=json,
+        cmds.moved = []
+        namespace = load_functions('seamless_activate', '_seamless_reposition_global_buttons',
+                                   cmds=cmds, json=json,
                                    SeamlessMeshClickDispatcher=Dispatcher,
                                    seamless_execute_action=lambda payload: None,
                                    _seamless_uuid=lambda node: 'root-id',
-                                   _seamless_node=lambda identifier: '|' + identifier)
+                                   _seamless_node=lambda identifier: '|' + identifier,
+                                   leaf=lambda node: node.rsplit('|', 1)[-1])
         dispatcher = namespace['seamless_activate']()
         self.assertEqual(dispatcher.actions, [('|button', ('root-id', 0, 'FK')),
                                               ('|reset', ('root-id', None, 'RESET_ALL')),
                                               ('|bookmark', ('root-id', None, 'BOOKMARK'))])
+        self.assertEqual(cmds.moved, [('|reset', (1.0, 6.0, 1.0)),
+                                      ('|bookmark', (1.0, 6.0, 1.0))])
 
     def test_upgrade_retains_bookmarks_and_hides_old_limb_bookmark_buttons(self):
         class Cmds:

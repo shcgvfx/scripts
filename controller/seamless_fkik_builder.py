@@ -2216,10 +2216,13 @@ def seamless_create_global_buttons(parent, size, position=(0.0, 0.0, 0.0)):
     size = max(float(size), 0.001)
     result = {}
     for action, sign in (('RESET_ALL', -1), ('BOOKMARK', 1)):
-        button = cmds.createNode('transform', name='M_Global_' + action + '_Mesh', parent=parent)
+        button = cmds.createNode('transform', name='M_Global_' + action + '_Mesh')
         button = full_transform_path(button)
-        cmds.xform(button, worldSpace=True, translation=position)
         cmds.move(sign * size * 0.65, size * 0.35, 0, button, relative=True, objectSpace=True)
+        cmds.xform(button, worldSpace=True, translation=position)
+        if parent:
+            button = cmds.parent(button, parent, absolute=True)[0]
+            button = full_transform_path(button)
         strokes = [(-0.22, 0, 1.0, 90), (0, 0.45, 0.44, 0),
                    (0, 0, 0.44, 0), (0.22, 0.23, 0.44, 90)]
         if action == 'BOOKMARK':
@@ -2320,8 +2323,7 @@ def seamless_initialize_rig(root, controls, system_root, size=1.0):
     else:
         button_position = cmds.xform(control_nodes.get('M_cog', root), query=True,
                                      worldSpace=True, translation=True)
-    global_buttons = seamless_create_global_buttons(root, size,
-                                                    button_position)
+    global_buttons = seamless_create_global_buttons(root, size, button_position)
     metadata = {'version': 2, 'controls': [_seamless_uuid(n) for n in control_nodes.values()],
                 'global_controls': [_seamless_uuid(control_nodes[name])
                                     for name in seamless_placement_control_names(controls)],
@@ -2418,6 +2420,7 @@ def seamless_activate():
             metadata = seamless_upgrade_v1(root, metadata)
         if metadata.get('version') != 2:
             raise ValueError('Unsupported seamless rig version: ' + root)
+        _seamless_reposition_global_buttons(root, metadata)
         root_id = _seamless_uuid(root)
         for index, limb in enumerate(metadata['limbs']):
             for action, button_id in limb['buttons'].items():
@@ -2427,6 +2430,37 @@ def seamless_activate():
     dispatcher.start()
     cmds._mca_seamless_dispatcher = dispatcher
     return dispatcher
+
+
+def _seamless_reposition_global_buttons(root, metadata):
+    """Move saved global R/B meshes above the head each time buttons activate."""
+    identifiers = metadata.get('global_buttons', {})
+    buttons = {action: _seamless_node(identifier)
+               for action, identifier in identifiers.items()
+               if action in ('RESET_ALL', 'BOOKMARK')}
+    if set(buttons) != {'RESET_ALL', 'BOOKMARK'}:
+        raise ValueError('Global reset/bookmark mesh buttons are missing under ' + root)
+    head = None
+    for identifier in metadata.get('controls', []):
+        try:
+            candidate = _seamless_node(identifier)
+        except ValueError:
+            continue
+        if leaf(candidate).lower() == 'm_neck_fk_ctl':
+            head = candidate
+            break
+    if head:
+        bounds = cmds.exactWorldBoundingBox(head)
+        position = ((bounds[0] + bounds[3]) * 0.5,
+                    bounds[4] + max(1.0, (bounds[4] - bounds[1]) * 0.12),
+                    (bounds[2] + bounds[5]) * 0.5)
+    else:
+        root_bounds = cmds.exactWorldBoundingBox(root)
+        position = ((root_bounds[0] + root_bounds[3]) * 0.5,
+                    root_bounds[4] + max(1.0, (root_bounds[4] - root_bounds[1]) * 0.08),
+                    (root_bounds[2] + root_bounds[5]) * 0.5)
+    for action, button in buttons.items():
+        cmds.xform(button, worldSpace=True, translation=position)
 
 
 def seamless_execute_action(payload, selected_before_click=None):
