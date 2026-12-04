@@ -2218,11 +2218,12 @@ def seamless_create_global_buttons(parent, size, position=(0.0, 0.0, 0.0)):
     for action, sign in (('RESET_ALL', -1), ('BOOKMARK', 1)):
         button = cmds.createNode('transform', name='M_Global_' + action + '_Mesh')
         button = full_transform_path(button)
-        cmds.move(sign * size * 0.65, size * 0.35, 0, button, relative=True, objectSpace=True)
+        button_position = (position[0] + sign * size * 0.9, position[1], position[2])
         cmds.xform(button, worldSpace=True, translation=position)
         if parent:
             button = cmds.parent(button, parent, absolute=True)[0]
             button = full_transform_path(button)
+        cmds.xform(button, worldSpace=True, translation=button_position)
         strokes = [(-0.22, 0, 1.0, 90), (0, 0.45, 0.44, 0),
                    (0, 0, 0.44, 0), (0.22, 0.23, 0.44, 90)]
         if action == 'BOOKMARK':
@@ -2459,8 +2460,11 @@ def _seamless_reposition_global_buttons(root, metadata):
         position = ((root_bounds[0] + root_bounds[3]) * 0.5,
                     root_bounds[4] + max(1.0, (root_bounds[4] - root_bounds[1]) * 0.08),
                     (root_bounds[2] + root_bounds[5]) * 0.5)
+    spacing = max(1.8, 2.5 * (bounds[3] - bounds[0])) if head else max(1.8, 0.2 * (root_bounds[3] - root_bounds[0]))
+    destinations = {'RESET_ALL': (position[0] - spacing * 0.5, position[1], position[2]),
+                    'BOOKMARK': (position[0] + spacing * 0.5, position[1], position[2])}
     for action, button in buttons.items():
-        cmds.xform(button, worldSpace=True, translation=position)
+        cmds.xform(button, worldSpace=True, translation=destinations[action])
 
 
 def seamless_execute_action(payload, selected_before_click=None):

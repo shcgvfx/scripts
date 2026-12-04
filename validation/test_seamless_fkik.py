@@ -530,8 +530,8 @@ class ActivationTests(unittest.TestCase):
                             leaf=lambda node: node.rsplit('|', 1)[-1])
         ns['seamless_activate']()
         self.assertEqual(cmds.head, '|rig|M_neck_FK_ctl')
-        self.assertEqual(cmds.moved, [('|rig|reset', (0.0, 11.2, 0.0)),
-                                      ('|rig|bookmark', (0.0, 11.2, 0.0))])
+        self.assertEqual(cmds.moved, [('|rig|reset', (-2.5, 11.2, 0.0)),
+                                      ('|rig|bookmark', (2.5, 11.2, 0.0))])
 
     def test_discovers_rigs_from_attribute_plugs(self):
         class Cmds:
@@ -567,8 +567,10 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(dispatcher.actions, [('|button', ('root-id', 0, 'FK')),
                                               ('|reset', ('root-id', None, 'RESET_ALL')),
                                               ('|bookmark', ('root-id', None, 'BOOKMARK'))])
-        self.assertEqual(cmds.moved, [('|reset', (1.0, 6.0, 1.0)),
-                                      ('|bookmark', (1.0, 6.0, 1.0))])
+        self.assertAlmostEqual(cmds.moved[0][1][0], 0.1)
+        self.assertAlmostEqual(cmds.moved[1][1][0], 1.9)
+        self.assertEqual(cmds.moved[0][1][1:], (6.0, 1.0))
+        self.assertEqual(cmds.moved[1][1][1:], (6.0, 1.0))
 
     def test_upgrade_retains_bookmarks_and_hides_old_limb_bookmark_buttons(self):
         class Cmds:
