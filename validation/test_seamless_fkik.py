@@ -468,6 +468,37 @@ class RigMetadataTests(unittest.TestCase):
         self.assertIn('drv_toe', limb['observe'])
         self.assertTrue({'R_ankle_ctl', 'R_IK_roll_ctl', 'R_ball_IK_ctl_grp'} <= set(limb['controls']))
 
+    def test_global_buttons_use_head_bounds_and_root_parent(self):
+        class Cmds:
+            def __init__(self): self.parents = []; self.attrs = {}
+            def attributeQuery(self, *args, **kwargs): return False
+            def addAttr(self, *args, **kwargs): pass
+            def setAttr(self, plug, value, **kwargs): self.attrs[plug] = value
+            def exactWorldBoundingBox(self, node):
+                self.head = node
+                return [-1, 0, -2, 1, 4, 2]
+        cmds = Cmds()
+        controls = [
+            {'name': 'M_cog', 'node': 'pelvis', 'area': 'GLOBAL', 'style': 'cog', 'ctrl_name': 'M_cog_CTL'},
+            {'name': 'M_neck_FK', 'node': 'neck_jnt', 'area': 'BODY', 'style': 'body',
+             'ctrl_name': 'M_neck_FK_ctl'},
+        ]
+        ns = load_functions('seamless_initialize_rig', 'seamless_pose_library_update',
+                            'seamless_limb_control_names', 'seamless_placement_control_names',
+                            cmds=cmds, json=json, re=re,
+                            _resolve_descendant=lambda root, name: name,
+                            _seamless_uuid=lambda node: node,
+                            seamless_create_global_buttons=lambda parent, size, position:
+                                {'RESET_ALL': parent + '|reset', 'BOOKMARK': parent + '|bookmark',
+                                 'position': position},
+                            seamless_capture_pose=lambda nodes: [])
+        ns['seamless_initialize_rig']('CONTROLS', controls, 'SYSTEM', size=2)
+        metadata = json.loads(cmds.attrs['CONTROLS.mcaSeamlessRig'])
+        self.assertEqual(cmds.head, 'M_neck_FK_ctl')
+        self.assertEqual(metadata['global_buttons']['position'], [0.0, 6.0, 0.0])
+        self.assertTrue(all(node.startswith('CONTROLS|') for node in metadata['global_buttons'].values()
+                            if node != [0.0, 6.0, 0.0]))
+
 
 class ActivationTests(unittest.TestCase):
     def test_discovers_rigs_from_attribute_plugs(self):

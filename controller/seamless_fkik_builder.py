@@ -2216,9 +2216,12 @@ def seamless_create_global_buttons(parent, size, position=(0.0, 0.0, 0.0)):
     size = max(float(size), 0.001)
     result = {}
     for action, sign in (('RESET_ALL', -1), ('BOOKMARK', 1)):
-        button = cmds.createNode('transform', name='M_Global_' + action + '_Mesh', parent=parent)
+        button = cmds.createNode('transform', name='M_Global_' + action + '_Mesh')
         button = full_transform_path(button)
         cmds.xform(button, worldSpace=True, translation=position)
+        if parent:
+            button = cmds.parent(button, parent, absolute=True)[0]
+            button = full_transform_path(button)
         cmds.move(sign * size * 0.65, size * 0.35, 0, button, relative=True, objectSpace=True)
         strokes = [(-0.22, 0, 1.0, 90), (0, 0.45, 0.44, 0),
                    (0, 0, 0.44, 0), (0.22, 0.23, 0.44, 90)]
@@ -2311,16 +2314,16 @@ def seamless_initialize_rig(root, controls, system_root, size=1.0):
                                    for name in seamless_limb_control_names(controls, side, limb)],
                       'pole': [_seamless_uuid(control_nodes[pv_name])] +
                               [_seamless_uuid(j) for j in drivers], 'buttons': buttons})
-    head_items = [item for item in controls if item['name'].lower() in ('m_head', 'm_neck_fk')]
+    head_items = [item for item in controls if item['name'].lower() == 'm_neck_fk']
     if head_items:
-        head = head_items[0]['node']
+        head = control_nodes[head_items[0]['name']]
         bounds = cmds.exactWorldBoundingBox(head)
         button_position = ((bounds[0] + bounds[3]) * 0.5, bounds[4] + max(size, (bounds[4] - bounds[1]) * 0.12),
                           (bounds[2] + bounds[5]) * 0.5)
     else:
         button_position = cmds.xform(control_nodes.get('M_cog', root), query=True,
                                      worldSpace=True, translation=True)
-    global_buttons = seamless_create_global_buttons(control_nodes.get('M_cog', root), size,
+    global_buttons = seamless_create_global_buttons(root, size,
                                                     button_position)
     metadata = {'version': 2, 'controls': [_seamless_uuid(n) for n in control_nodes.values()],
                 'global_controls': [_seamless_uuid(control_nodes[name])
@@ -2377,10 +2380,10 @@ def seamless_upgrade_v1(root, old_metadata):
     changed = False
     try:
         parent = paths[global_ids[-1]]
-        button_parent = cmds.createNode('transform', name='seamlessGlobalButtons#', parent=parent)
+        button_parent = cmds.createNode('transform', name='seamlessGlobalButtons#', parent=root)
         changed = True
         head_control = next((identifier for identifier in controls
-                             if leaf(paths[identifier]).lower() in ('m_head_fk_ctl', 'm_neck_fk_ctl')), None)
+                             if leaf(paths[identifier]).lower() == 'm_neck_fk_ctl'), None)
         head_position = (cmds.exactWorldBoundingBox(paths[head_control])
                          if head_control else None)
         if head_position:
