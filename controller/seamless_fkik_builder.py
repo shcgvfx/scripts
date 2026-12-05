@@ -392,10 +392,6 @@ def plan(skeleton_group, system_group, suffix, prefix, distance, switch_distance
                 if driver_joint and (fk_joint or ik_joint):
                     axes = {'translate': ['x', 'y', 'z'],
                             'rotate': ['x', 'y', 'z']}
-                    # group2's right hip driver intentionally leaves rotateY
-                    # free; keep that axis policy when rebuilding the blend.
-                    if part == 'Leg' and side == 'R_' and role == 'hip':
-                        axes['rotate'] = ['x', 'z']
                     blend_links.append({
                         'driver': driver_joint,
                         'fk': fk_joint,
@@ -500,7 +496,8 @@ def plan(skeleton_group, system_group, suffix, prefix, distance, switch_distance
     neck_node = find(skeleton, 'M_neck', False)
     if neck_node:
         neck_entry = dict(name='M_neck_FK', node=neck_node, area='BODY',
-                          parent='M_chest_FK', style='body', shape_scale=3.377 * 0.8)
+                          parent='M_upchest_FK' if upchest_node else 'M_chest_FK',
+                          style='body', shape_scale=3.377 * 0.8)
         neck_fk_joint = find(fk, 'M_neck', False)
         if neck_fk_joint:
             neck_entry['system_fk_joint'] = neck_fk_joint
@@ -855,8 +852,25 @@ def _control_area_group(base, area):
     return _ensure_control_group(base, 'all_body_ctl_grp')
 
 
-def build(top, controls, size, system_root=None, skeleton_root=None):
+def right_placement_matrix(matrix, axis):
+    """Rotate a Maya row-vector world matrix 180 degrees about its local axis."""
+    axis = axis.upper()
+    if axis not in ('X', 'Y', 'Z'):
+        raise ValueError('Choose X, Y or Z for the right placement flip axis.')
+    result = list(matrix)
+    for row, label in enumerate('XYZ'):
+        if label != axis:
+            for column in range(3):
+                result[row * 4 + column] *= -1.0
+    return result
+
+
+def build(top, controls, size, system_root=None, skeleton_root=None, right_flip_axis=None):
     # Snapshot first so newly created controls cannot influence source values.
+    if any(item['name'].startswith('R_') and
+           (item.get('system_fk_joint') or item.get('system_ik_joint'))
+           for item in controls) and right_flip_axis not in ('X', 'Y', 'Z'):
+        raise ValueError('Select a right placement flip axis before building.')
     transforms = {item['node']: cmds.xform(item['node'], q=True, ws=True, matrix=True) for item in controls}
     spine_nodes = next((item.get('spine_curve_joints') for item in controls
                         if item.get('spine_curve_joints')), None)
@@ -879,6 +893,7 @@ def build(top, controls, size, system_root=None, skeleton_root=None):
                 'transform', name='Spine_Spline_CRV', parent=spine_group))
             fit_spine_curve(spine_curve, curve_spine_nodes)
         groups, created, placements, offsets = {}, {}, {}, {}
+        right_placement_checks = []
         spine_constraint_nodes = {}
         custom_parent_groups = {}
         for item in controls:
@@ -899,6 +914,9 @@ def build(top, controls, size, system_root=None, skeleton_root=None):
             ctrl_name = item.get('ctrl_name', name + ('_CTL' if area == 'GLOBAL' else '_ctl'))
             cmds.createNode('transform', name=placement_name, parent=parent)
             placement = parent + '|' + placement_name
+            joint_ref = item.get('system_fk_joint') or item.get('system_ik_joint')
+            if name.startswith('R_') and joint_ref and 'pv_matrix' not in item:
+                right_placement_checks.append((_seamless_uuid(placement), joint_ref))
             if 'pv_matrix' in item:
                 locator = cmds.spaceLocator(name='pvBuildTemp#')[0]
                 cmds.xform(locator, worldSpace=True, matrix=item['pv_matrix'])
@@ -915,7 +933,11 @@ def build(top, controls, size, system_root=None, skeleton_root=None):
                 control_matrix[:12] = orientation_matrix[:12]
                 cmds.xform(placement, ws=True, matrix=control_matrix)
             else:
-                cmds.xform(placement, ws=True, matrix=transforms[item['node']])
+                matrix = transforms[item['node']]
+                if (name.startswith('R_') and
+                        (item.get('system_fk_joint') or item.get('system_ik_joint'))):
+                    matrix = right_placement_matrix(matrix, right_flip_axis)
+                cmds.xform(placement, ws=True, matrix=matrix)
             if 'position' in item and 'pv_matrix' not in item:
                 cmds.xform(placement, ws=True, translation=item['position'])
             cmds.createNode('transform', name=offset_name, parent=placement)
@@ -1377,13 +1399,32 @@ def build(top, controls, size, system_root=None, skeleton_root=None):
                 raise ValueError('{} arm controller group must inherit from {}'.format(
                     side, leaf(upper_body_control)))
         if 'M_neck_FK' in placements:
-            chest_control = created.get('M_chest_FK')
+            neck_parent_name = 'M_upchest_FK' if 'M_upchest_FK' in created else 'M_chest_FK'
+            neck_parent_control = created.get(neck_parent_name)
             actual_parent = (cmds.listRelatives(
                 placements['M_neck_FK'], parent=True, fullPath=True) or [None])[0]
-            if not chest_control or actual_parent != chest_control:
-                raise ValueError('M_neck_FK placement must inherit from M_chest_FK.')
+            if not neck_parent_control or actual_parent != neck_parent_control:
+                raise ValueError('M_neck_FK placement must inherit from {}.'.format(
+                    neck_parent_name))
         if system_root and skeleton_root:
             seamless_initialize_rig(root, controls, system_root, size=size)
+        for identifier, joint_ref in right_placement_checks:
+            placement = _seamless_node(identifier)
+            joint = _resolve_descendant(system_root, joint_ref)
+            if not joint:
+                raise ValueError('Cannot verify right placement: missing joint ' + str(joint_ref))
+            joint_matrix = cmds.xform(joint, query=True, worldSpace=True, matrix=True)
+            actual_matrix = cmds.xform(placement, query=True, worldSpace=True, matrix=True)
+            expected_matrix = right_placement_matrix(joint_matrix, right_flip_axis)
+            expected_rotation = om.MTransformationMatrix(om.MMatrix(expected_matrix)).rotation(asQuaternion=True)
+            actual_rotation = om.MTransformationMatrix(om.MMatrix(actual_matrix)).rotation(asQuaternion=True)
+            delta = expected_rotation.inverse() * actual_rotation
+            angle = math.degrees(2.0 * math.acos(max(-1.0, min(1.0, abs(delta.w)))))
+            distance = math.sqrt(sum((expected_matrix[i] - actual_matrix[i]) ** 2 for i in range(12, 15)))
+            if distance > 0.001 or angle > 0.01:
+                raise ValueError('Right placement alignment failed: {} <- {} '
+                                 '(position {:.6f}, rotation {:.6f} degrees; local {} axis).'.format(
+                                     placement, joint, distance, angle, right_flip_axis))
         succeeded = True
     except Exception:
         cmds.undoInfo(closeChunk=True)
@@ -2585,10 +2626,13 @@ class Dialog(QtWidgets.QDialog):
         self.switch_distance.setRange(0.01, 10)
         self.switch_distance.setSingleStep(0.05)
         self.switch_distance.setValue(0.35)
+        self.right_flip_axis = QtWidgets.QComboBox()
+        self.right_flip_axis.addItems(['Select axis', 'X', 'Y', 'Z'])
         form.addRow('Top group prefix', self.prefix)
         form.addRow('Skeleton suffix', self.suffix)
         form.addRow('Control curve size', self.size)
         form.addRow('Switch distance / limb length', self.switch_distance)
+        form.addRow('Right placement local 180° axis', self.right_flip_axis)
         self.key_changes = QtWidgets.QCheckBox('Key changed controls and switch')
         self.key_changes.setChecked(bool(getattr(cmds, '_mca_seamless_key', False)))
         self.key_changes.toggled.connect(lambda enabled: setattr(cmds, '_mca_seamless_key', enabled))
@@ -2662,7 +2706,7 @@ class Dialog(QtWidgets.QDialog):
         try:
             top, controls, _ = self.get_plan()
             result = build(top, controls, self.size.value(), self.fields['system'].text(),
-                           self.fields['skeleton'].text())
+                           self.fields['skeleton'].text(), self.right_flip_axis.currentText())
             seamless_activate()
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, 'Build stopped', str(exc))
