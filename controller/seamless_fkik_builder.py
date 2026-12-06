@@ -323,6 +323,11 @@ def plan(skeleton_group, system_group, suffix, prefix, distance, switch_distance
             skeleton_fk = [find(skeleton, side + role) for role in fk_roles]
             skeleton_ik = [find(skeleton, side + role) for role in ik_roles]
             limb_keys.update((side + role).lower() for role in all_roles)
+            # Skeleton joints may spell the shoulder joint either way. Both
+            # spellings belong to the arm chain, so neither gets a separate
+            # body control under all_body_ctl_grp.
+            limb_keys.update((side + role).lower().replace('sholder', 'shoulder')
+                             for role in all_roles)
             prev = None
             for role, node, system_joint in zip(fk_roles, skeleton_fk, fk_nodes):
                 name = side + role + '_FK'
@@ -424,6 +429,13 @@ def plan(skeleton_group, system_group, suffix, prefix, distance, switch_distance
             pivots.append(side + part)
     if not controls:
         raise ValueError('No FK/IK limb chains found inside the selected system group.')
+    # The upchest control is created before the body controls so the neck
+    # control group can be parented under its control.
+    upchest_node = find(skeleton, 'M_upchest', False)
+    if upchest_node:
+        controls.append(dict(name='M_upchest_FK', node=upchest_node, area='UPCHEST', parent=None,
+                             style='body', shape_scale=3.377 * 0.8,
+                             driver_constraints=[('parentConstraint', upchest_node)]))
     # Body and fingers follow the skeleton hierarchy. Skip limb joints already
     # represented by FK/IK controls and leaf tips, which do not need controls.
     spine_set = set(spine_nodes)
@@ -459,6 +471,11 @@ def plan(skeleton_group, system_group, suffix, prefix, distance, switch_distance
             parent_name = None
         entry = dict(name=name, node=node, area=area, parent=parent_name,
                      style='finger' if area.endswith('FINGERS') else 'body')
+        if parent_name is None and upchest_node and re.match(r'^m_neck\d*$', name.lower()):
+            # The neck control group hangs under the upchest control instead of
+            # all_body_ctl_grp, and the first neck placement is named M_neck_placement.
+            entry['parent'] = 'M_upchest_FK'
+            entry['placement_name'] = 'M_neck_placement'
         if area.endswith('FINGERS'):
             children = cmds.listRelatives(node, children=True, fullPath=True, type='joint') or []
             if children:
@@ -488,11 +505,6 @@ def plan(skeleton_group, system_group, suffix, prefix, distance, switch_distance
              style='body', shape_scale=3.377 * 0.8,
              driver_constraints=[('orientConstraint', chest_node)]),
     ])
-    upchest_node = find(skeleton, 'M_upchest', False)
-    if upchest_node:
-        controls.append(dict(name='M_upchest_FK', node=upchest_node, area='UPCHEST', parent=None,
-                             style='body', shape_scale=3.377 * 0.8,
-                             driver_constraints=[('parentConstraint', upchest_node)]))
     neck_node = find(skeleton, 'M_neck', False)
     if neck_node:
         neck_entry = dict(name='M_neck_FK', node=neck_node, area='BODY',
@@ -1406,6 +1418,17 @@ def build(top, controls, size, system_root=None, skeleton_root=None, right_flip_
             if not neck_parent_control or actual_parent != neck_parent_control:
                 raise ValueError('M_neck_FK placement must inherit from {}.'.format(
                     neck_parent_name))
+        for item in controls:
+            if item.get('placement_name') != 'M_neck_placement':
+                continue
+            neck_parent_control = created.get(item['parent'])
+            neck_placement = placements[item['name']]
+            actual_parent = (cmds.listRelatives(
+                neck_placement, parent=True, fullPath=True) or [None])[0]
+            if not neck_parent_control or actual_parent != neck_parent_control:
+                raise ValueError('M_neck_placement must inherit from {}.'.format(item['parent']))
+            if leaf(neck_placement) != 'M_neck_placement':
+                raise ValueError('Neck placement group was renamed by Maya: ' + neck_placement)
         if system_root and skeleton_root:
             seamless_initialize_rig(root, controls, system_root, size=size)
         for identifier, joint_ref in right_placement_checks:
