@@ -3,6 +3,7 @@
 The active dialog workflow uses only selected skeleton and system groups. It
 does not inspect or require a reference controls group or external shape data.
 """
+import ast
 import json
 import math
 import re
@@ -2402,6 +2403,9 @@ def seamless_initialize_rig(root, controls, system_root, size=1.0):
     snapshot = seamless_capture_pose(list(control_nodes.values()))
     cmds.setAttr(root + '.mcaSeamlessPoses',
                  seamless_pose_library_update('', 'original', snapshot), type='string')
+    root_control = control_nodes.get('M_root')
+    if root_control:
+        seamless_embed_runtime([root_control])
 
 
 def seamless_upgrade_v1(root, old_metadata):
@@ -2619,6 +2623,149 @@ def seamless_execute_action(payload, selected_before_click=None):
         QtWidgets.QMessageBox.warning(None, 'Seamless FK/IK', str(exc))
 
 
+SEAMLESS_RUNTIME_ATTRIBUTE = 'mcaSeamlessRuntime'
+SEAMLESS_RUNTIME_FLAG = 'mcaSeamlessAutoRun'
+SEAMLESS_RUNTIME_SCRIPT_NODE = 'mcaSeamlessRuntimeScript'
+SEAMLESS_RUNTIME_NAMES = (
+    'leaf', '_seamless_uuid', '_seamless_node',
+    'seamless_pose_library_update', 'seamless_pose_library_get', 'seamless_filter_pose',
+    'seamless_capture_pose', 'seamless_prepare_pose_restore', 'seamless_apply_pose',
+    'seamless_control_target_matrix', 'seamless_world_matrices_match',
+    'seamless_switch_fk', 'seamless_pole_vector_position', 'seamless_switch_ik',
+    'SeamlessMeshClickDispatcher', 'seamless_execute_action', 'seamless_scene_activate',
+)
+SEAMLESS_RUNTIME_HEADER = '''"""Stored seamless FK/IK button runtime. Generated; do not edit by hand."""
+import json
+import math
+import maya.cmds as cmds
+from PySide6 import QtWidgets
+'''
+SEAMLESS_RUNTIME_BOOTSTRAP = '''import maya.cmds as cmds
+try:
+    for plug in cmds.ls('*.mcaSeamlessRuntime', long=True, recursive=True) or []:
+        node = plug.rsplit('.', 1)[0]
+        if (cmds.attributeQuery('mcaSeamlessAutoRun', node=node, exists=True) and
+                not cmds.getAttr(node + '.mcaSeamlessAutoRun')):
+            continue
+        code = cmds.getAttr(plug) or ''
+        if not code.strip():
+            continue
+        namespace = {'__name__': 'mcaSeamlessRuntime'}
+        exec(compile(code, node + '.mcaSeamlessRuntime', 'exec'), namespace)
+        namespace['seamless_scene_activate']()
+        break
+except Exception as exc:
+    cmds.warning('Seamless FK/IK buttons were not activated: {}'.format(exc))
+'''
+
+
+def _seamless_root_controls():
+    """Return every M_root_CTL that belongs to a saved seamless rig."""
+    result = []
+    for plug in cmds.ls('*.mcaSeamlessRig', long=True, recursive=True) or []:
+        try:
+            metadata = json.loads(cmds.getAttr(plug) or '{}')
+        except (TypeError, ValueError):
+            continue
+        for identifier in metadata.get('controls', []):
+            try:
+                node = _seamless_node(identifier)
+            except ValueError:
+                continue
+            if leaf(node).lower() == 'm_root_ctl' and node not in result:
+                result.append(node)
+    return result
+
+
+def seamless_scene_activate():
+    """Rebind saved mesh buttons using only code stored inside the scene."""
+    previous = getattr(cmds, '_mca_seamless_dispatcher', None)
+    if previous:
+        try:
+            previous.stop()
+        except Exception:
+            pass
+    dispatcher = SeamlessMeshClickDispatcher(seamless_execute_action)
+    for plug in cmds.ls('*.mcaSeamlessRig', long=True, recursive=True) or []:
+        root = plug.rsplit('.', 1)[0]
+        metadata = json.loads(cmds.getAttr(plug))
+        if metadata.get('version') != 2:
+            # Version 1 rigs are upgraded by the tool, never at file load.
+            continue
+        root_id = _seamless_uuid(root)
+        for index, limb in enumerate(metadata['limbs']):
+            for action, button_id in limb['buttons'].items():
+                dispatcher.register(_seamless_node(button_id), (root_id, index, action))
+        for action, button_id in metadata['global_buttons'].items():
+            dispatcher.register(_seamless_node(button_id), (root_id, None, action))
+    dispatcher.start()
+    cmds._mca_seamless_dispatcher = dispatcher
+    return dispatcher
+
+
+def seamless_runtime_source(path=None):
+    """Return self-contained button runtime code cut from this script file."""
+    source_path = path or globals().get('__file__')
+    if not source_path:
+        raise ValueError('Cannot read this script file to build the stored runtime.')
+    with open(source_path, 'r', encoding='utf-8-sig') as handle:
+        text = handle.read()
+    lines = text.splitlines()
+    tree = ast.parse(text)
+    segments, found = [], set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in SEAMLESS_RUNTIME_NAMES:
+            segments.append('\n'.join(lines[node.lineno - 1:node.end_lineno]))
+            found.add(node.name)
+    missing = [name for name in SEAMLESS_RUNTIME_NAMES if name not in found]
+    if missing:
+        raise ValueError('Runtime source is missing: ' + ', '.join(missing))
+    return SEAMLESS_RUNTIME_HEADER + '\n\n' + '\n\n\n'.join(segments) + '\n'
+
+
+def seamless_embed_runtime(root_controls=None):
+    """Store the button runtime on M_root_CTL and run it when the file opens.
+
+    The code lives in a string attribute, which the Channel Box cannot show, so
+    a companion boolean ``mcaSeamlessAutoRun`` is added to the Channel Box and
+    switches the automatic activation on or off.
+    """
+    targets = list(root_controls) if root_controls else _seamless_root_controls()
+    if not targets:
+        raise ValueError('No M_root_CTL with saved seamless rig data was found in this scene.')
+    source = seamless_runtime_source()
+    for node in targets:
+        if not cmds.attributeQuery(SEAMLESS_RUNTIME_ATTRIBUTE, node=node, exists=True):
+            cmds.addAttr(node, longName=SEAMLESS_RUNTIME_ATTRIBUTE, dataType='string')
+        cmds.setAttr(node + '.' + SEAMLESS_RUNTIME_ATTRIBUTE, source, type='string')
+        if not cmds.attributeQuery(SEAMLESS_RUNTIME_FLAG, node=node, exists=True):
+            cmds.addAttr(node, longName=SEAMLESS_RUNTIME_FLAG, attributeType='bool',
+                         keyable=False, channelBox=True)
+        cmds.setAttr(node + '.' + SEAMLESS_RUNTIME_FLAG, 1)
+    nodes = cmds.ls(SEAMLESS_RUNTIME_SCRIPT_NODE, type='script') or []
+    if len(nodes) > 1:
+        raise ValueError('Multiple runtime script nodes exist: ' + ', '.join(nodes))
+    script_node = nodes[0] if nodes else cmds.createNode('script', name=SEAMLESS_RUNTIME_SCRIPT_NODE)
+    cmds.setAttr(script_node + '.sourceType', 1)
+    cmds.setAttr(script_node + '.scriptType', 2)
+    cmds.setAttr(script_node + '.before', SEAMLESS_RUNTIME_BOOTSTRAP, type='string')
+    cmds.setAttr(script_node + '.after', '', type='string')
+    return targets, script_node
+
+
+def seamless_activate_from_scene():
+    """Execute the runtime stored on M_root_CTL and activate the buttons."""
+    for plug in cmds.ls('*.' + SEAMLESS_RUNTIME_ATTRIBUTE, long=True, recursive=True) or []:
+        node = plug.rsplit('.', 1)[0]
+        code = cmds.getAttr(plug) or ''
+        if not code.strip():
+            continue
+        namespace = {'__name__': 'mcaSeamlessRuntime'}
+        exec(compile(code, node + '.' + SEAMLESS_RUNTIME_ATTRIBUTE, 'exec'), namespace)
+        return namespace['seamless_scene_activate']()
+    raise ValueError('No stored seamless runtime was found on M_root_CTL.')
+
+
 class Dialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2665,7 +2812,8 @@ class Dialog(QtWidgets.QDialog):
             'The controls group is created beside the selected skeleton and system groups. '
             'Twist and roll joint systems are excluded. Limb R restores that limb. '
             'The R and B beside COG reset the character and manage bookmarks. '
-            'Use Activate buttons after reopening the scene.'))
+            'Activate buttons rebinds this session. Embed auto-activation stores the '
+            'button runtime on M_root_CTL and adds mcaSeamlessAutoRun to its Channel Box.'))
         self.output = QtWidgets.QPlainTextEdit()
         self.output.setReadOnly(True)
         layout.addWidget(self.output)
@@ -2673,6 +2821,7 @@ class Dialog(QtWidgets.QDialog):
         layout.addLayout(row)
         for title, callback in (('Preview', self.preview), ('Build controls', self.create),
                                 ('Activate buttons', self.activate_buttons),
+                                ('Embed auto-activation', self.embed_runtime),
                                 ('Close', self.close)):
             button = QtWidgets.QPushButton(title)
             button.clicked.connect(callback)
@@ -2685,6 +2834,16 @@ class Dialog(QtWidgets.QDialog):
             seamless_activate()
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, 'Activate buttons', str(exc))
+
+    def embed_runtime(self):
+        try:
+            targets, script_node = seamless_embed_runtime()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, 'Embed auto-activation', str(exc))
+            return
+        QtWidgets.QMessageBox.information(
+            self, 'Embed auto-activation',
+            'Stored the button runtime on {} and updated {}.'.format(', '.join(targets), script_node))
 
     def load_pair(self):
         selection = cmds.ls(selection=True, long=True, type='transform') or []
