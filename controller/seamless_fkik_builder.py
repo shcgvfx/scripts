@@ -2629,9 +2629,12 @@ def seamless_execute_action(payload, selected_before_click=None):
         QtWidgets.QMessageBox.warning(None, 'Seamless FK/IK', str(exc))
 
 
-SEAMLESS_RUNTIME_ATTRIBUTE = 'mcaSeamlessRuntime'
-SEAMLESS_RUNTIME_FLAG = 'mcaSeamlessAutoRun'
-SEAMLESS_RUNTIME_SCRIPT_NODE = 'mcaSeamlessRuntimeScript'
+SEAMLESS_RUNTIME_ATTRIBUTE = 'seamlessRuntime'
+SEAMLESS_RUNTIME_FLAG = 'seamlessAutoRun'
+SEAMLESS_RUNTIME_SCRIPT_NODE = 'seamlessRuntimeScript'
+SEAMLESS_LEGACY_ATTRIBUTE = 'mcaSeamlessRuntime'
+SEAMLESS_LEGACY_FLAG = 'mcaSeamlessAutoRun'
+SEAMLESS_LEGACY_SCRIPT_NODE = 'mcaSeamlessRuntimeScript'
 SEAMLESS_RUNTIME_NAMES = (
     'leaf', '_seamless_uuid', '_seamless_node',
     'seamless_pose_library_update', 'seamless_pose_library_get', 'seamless_filter_pose',
@@ -2648,16 +2651,16 @@ from PySide6 import QtWidgets
 '''
 SEAMLESS_RUNTIME_BOOTSTRAP = '''import maya.cmds as cmds
 try:
-    for plug in cmds.ls('*.mcaSeamlessRuntime', long=True, recursive=True) or []:
+    for plug in cmds.ls('*.seamlessRuntime', long=True, recursive=True) or []:
         node = plug.rsplit('.', 1)[0]
-        if (cmds.attributeQuery('mcaSeamlessAutoRun', node=node, exists=True) and
-                not cmds.getAttr(node + '.mcaSeamlessAutoRun')):
+        if (cmds.attributeQuery('seamlessAutoRun', node=node, exists=True) and
+                not cmds.getAttr(node + '.seamlessAutoRun')):
             continue
         code = cmds.getAttr(plug) or ''
         if not code.strip():
             continue
-        namespace = {'__name__': 'mcaSeamlessRuntime'}
-        exec(compile(code, node + '.mcaSeamlessRuntime', 'exec'), namespace)
+        namespace = {'__name__': 'seamlessRuntime'}
+        exec(compile(code, node + '.seamlessRuntime', 'exec'), namespace)
         namespace['seamless_scene_activate']()
         break
 except Exception as exc:
@@ -2771,8 +2774,9 @@ def seamless_embed_runtime(root_controls=None):
     """Store the button runtime on M_root_CTL and run it when the file opens.
 
     The code lives in a string attribute, which the Channel Box cannot show, so
-    a companion boolean ``mcaSeamlessAutoRun`` is added to the Channel Box and
-    switches the automatic activation on or off.
+    a companion boolean ``seamlessAutoRun`` is added to the Channel Box and
+    switches the automatic activation on or off. Attributes and script nodes
+    written under the earlier mca-prefixed names are removed.
     """
     targets = list(root_controls) if root_controls else _seamless_root_controls()
     if not targets:
@@ -2787,6 +2791,12 @@ def seamless_embed_runtime(root_controls=None):
         cmds.setAttr(node + '.' + SEAMLESS_RUNTIME_FLAG, 1)
         # addAttr has no channelBox flag; setAttr shows the attribute in the Channel Box.
         cmds.setAttr(node + '.' + SEAMLESS_RUNTIME_FLAG, channelBox=True)
+        for legacy in (SEAMLESS_LEGACY_ATTRIBUTE, SEAMLESS_LEGACY_FLAG):
+            if cmds.attributeQuery(legacy, node=node, exists=True):
+                cmds.deleteAttr(node + '.' + legacy)
+    legacy_nodes = cmds.ls(SEAMLESS_LEGACY_SCRIPT_NODE, type='script') or []
+    if legacy_nodes:
+        cmds.delete(legacy_nodes)
     nodes = cmds.ls(SEAMLESS_RUNTIME_SCRIPT_NODE, type='script') or []
     if len(nodes) > 1:
         raise ValueError('Multiple runtime script nodes exist: ' + ', '.join(nodes))
@@ -2858,7 +2868,7 @@ class Dialog(QtWidgets.QDialog):
             'Twist and roll joint systems are excluded. Limb R restores that limb. '
             'The R and B beside COG reset the character and manage bookmarks. '
             'Activate buttons rebinds this session. Embed auto-activation stores the '
-            'button runtime on M_root_CTL and adds mcaSeamlessAutoRun to its Channel Box.'))
+            'button runtime on M_root_CTL and adds seamlessAutoRun to its Channel Box.'))
         self.output = QtWidgets.QPlainTextEdit()
         self.output.setReadOnly(True)
         layout.addWidget(self.output)
