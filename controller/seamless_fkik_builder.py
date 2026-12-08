@@ -6,7 +6,9 @@ does not inspect or require a reference controls group or external shape data.
 import ast
 import json
 import math
+import os
 import re
+import sys
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
 from maya import OpenMayaUI
@@ -2703,12 +2705,31 @@ def seamless_scene_activate():
     return dispatcher
 
 
+def _seamless_source_path(path=None):
+    """Return a readable path of this script, even when run without __file__.
+
+    MCA Editor and other hosts exec the file contents in a namespace that has
+    no __file__, so the compiled filename and the module entry are tried too.
+    """
+    candidates = [path, globals().get('__file__')]
+    try:
+        candidates.append(seamless_runtime_source.__code__.co_filename)
+    except AttributeError:
+        pass
+    module = sys.modules.get(__name__)
+    if module is not None:
+        candidates.append(getattr(module, '__file__', None))
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    raise ValueError(
+        'Cannot read this script file to build the stored runtime. Tried: {}'.format(
+            ', '.join(str(item) for item in candidates if item) or 'no path'))
+
+
 def seamless_runtime_source(path=None):
     """Return self-contained button runtime code cut from this script file."""
-    source_path = path or globals().get('__file__')
-    if not source_path:
-        raise ValueError('Cannot read this script file to build the stored runtime.')
-    with open(source_path, 'r', encoding='utf-8-sig') as handle:
+    with open(_seamless_source_path(path), 'r', encoding='utf-8-sig') as handle:
         text = handle.read()
     lines = text.splitlines()
     tree = ast.parse(text)
