@@ -2783,9 +2783,10 @@ def seamless_embed_runtime(root_controls=None):
             cmds.addAttr(node, longName=SEAMLESS_RUNTIME_ATTRIBUTE, dataType='string')
         cmds.setAttr(node + '.' + SEAMLESS_RUNTIME_ATTRIBUTE, source, type='string')
         if not cmds.attributeQuery(SEAMLESS_RUNTIME_FLAG, node=node, exists=True):
-            cmds.addAttr(node, longName=SEAMLESS_RUNTIME_FLAG, attributeType='bool',
-                         keyable=False, channelBox=True)
+            cmds.addAttr(node, longName=SEAMLESS_RUNTIME_FLAG, attributeType='bool', keyable=False)
         cmds.setAttr(node + '.' + SEAMLESS_RUNTIME_FLAG, 1)
+        # addAttr has no channelBox flag; setAttr shows the attribute in the Channel Box.
+        cmds.setAttr(node + '.' + SEAMLESS_RUNTIME_FLAG, channelBox=True)
     nodes = cmds.ls(SEAMLESS_RUNTIME_SCRIPT_NODE, type='script') or []
     if len(nodes) > 1:
         raise ValueError('Multiple runtime script nodes exist: ' + ', '.join(nodes))
