@@ -2407,7 +2407,11 @@ def seamless_initialize_rig(root, controls, system_root, size=1.0):
                  seamless_pose_library_update('', 'original', snapshot), type='string')
     root_control = control_nodes.get('M_root')
     if root_control:
-        seamless_embed_runtime([root_control])
+        # Embedding must never stop a build; the dialog button reports errors.
+        try:
+            seamless_embed_runtime([root_control])
+        except Exception as exc:
+            cmds.warning('Seamless FK/IK buttons were not embedded: {}'.format(exc))
 
 
 def seamless_upgrade_v1(root, old_metadata):
@@ -2708,8 +2712,10 @@ def seamless_scene_activate():
 def _seamless_source_path(path=None):
     """Return a readable path of this script, even when run without __file__.
 
-    MCA Editor and other hosts exec the file contents in a namespace that has
-    no __file__, so the compiled filename and the module entry are tried too.
+    MCA Editor execs the file contents compiled as ``<mca_editor>``, so neither
+    ``__file__`` nor the compiled filename is a real path. The script folders on
+    ``sys.path`` are searched for this file as well, and a copy that defines the
+    whole runtime is preferred over any other readable copy.
     """
     candidates = [path, globals().get('__file__')]
     try:
@@ -2719,9 +2725,26 @@ def _seamless_source_path(path=None):
     module = sys.modules.get(__name__)
     if module is not None:
         candidates.append(getattr(module, '__file__', None))
+    for entry in sys.path:
+        if not entry:
+            continue
+        candidates.append(os.path.join(entry, 'seamless_fkik_builder.py'))
+        candidates.append(os.path.join(entry, 'controller', 'seamless_fkik_builder.py'))
+    readable = []
     for candidate in candidates:
-        if candidate and os.path.isfile(candidate):
+        if candidate and os.path.isfile(candidate) and candidate not in readable:
+            readable.append(candidate)
+    for candidate in readable:
+        try:
+            with open(candidate, 'r', encoding='utf-8-sig') as handle:
+                names = {node.name for node in ast.parse(handle.read()).body
+                         if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+        except (OSError, SyntaxError):
+            continue
+        if set(SEAMLESS_RUNTIME_NAMES) <= names:
             return candidate
+    if readable:
+        return readable[0]
     raise ValueError(
         'Cannot read this script file to build the stored runtime. Tried: {}'.format(
             ', '.join(str(item) for item in candidates if item) or 'no path'))
