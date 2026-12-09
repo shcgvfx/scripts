@@ -2313,6 +2313,46 @@ def seamless_create_global_buttons(parent, size, position=(0.0, 0.0, 0.0)):
     return result
 
 
+def _seamless_read_attribute(node, name, legacy):
+    """Return (plug, value) for a saved attribute, preferring the current name."""
+    failure = None
+    for attr in (name, legacy):
+        plug = node + '.' + attr
+        try:
+            return plug, cmds.getAttr(plug)
+        except Exception as exc:
+            failure = exc
+    raise ValueError('Missing saved attribute on {}: {} ({})'.format(node, name, failure))
+
+
+def _seamless_rig_roots():
+    """Return every node that stores rig metadata, current name first."""
+    roots = []
+    for pattern in ('*.seamlessRig', '*.mcaSeamlessRig'):
+        for plug in cmds.ls(pattern, long=True, recursive=True) or []:
+            root = plug.rsplit('.', 1)[0]
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
+def _seamless_migrate_rig_attributes(root):
+    """Move saved metadata to the current attribute names; best effort."""
+    try:
+        for name, legacy in (('seamlessRig', 'mcaSeamlessRig'),
+                             ('seamlessPoses', 'mcaSeamlessPoses')):
+            plug, value = _seamless_read_attribute(root, name, legacy)
+            if plug.endswith('.' + name):
+                continue
+            if not cmds.attributeQuery(name, node=root, exists=True):
+                cmds.addAttr(root, longName=name, dataType='string')
+            cmds.setAttr(root + '.' + name, value, type='string')
+            cmds.deleteAttr(plug)
+    except Exception:
+        # Reading the legacy names still works, so a failed move is not fatal.
+        pass
+
+
 def seamless_initialize_rig(root, controls, system_root, size=1.0):
     """Store rig bindings and the initial pose in the controls hierarchy."""
     planned = {item['name']: item for item in controls}
@@ -2397,13 +2437,14 @@ def seamless_initialize_rig(root, controls, system_root, size=1.0):
                                     for name in seamless_placement_control_names(controls)],
                 'global_buttons': {action: _seamless_uuid(node) for action, node in global_buttons.items()},
                 'limbs': limbs}
-    for attr in ('mcaSeamlessRig', 'mcaSeamlessPoses'):
+    for attr in ('seamlessRig', 'seamlessPoses', 'mcaSeamlessRig', 'mcaSeamlessPoses'):
         if cmds.attributeQuery(attr, node=root, exists=True):
             raise ValueError('Unexpected pre-existing attribute on controls root: ' + attr)
+    for attr in ('seamlessRig', 'seamlessPoses'):
         cmds.addAttr(root, longName=attr, dataType='string')
-    cmds.setAttr(root + '.mcaSeamlessRig', json.dumps(metadata), type='string')
+    cmds.setAttr(root + '.seamlessRig', json.dumps(metadata), type='string')
     snapshot = seamless_capture_pose(list(control_nodes.values()))
-    cmds.setAttr(root + '.mcaSeamlessPoses',
+    cmds.setAttr(root + '.seamlessPoses',
                  seamless_pose_library_update('', 'original', snapshot), type='string')
     root_control = control_nodes.get('M_root')
     if root_control:
@@ -2471,7 +2512,8 @@ def seamless_upgrade_v1(root, old_metadata):
         metadata.update(version=2, global_controls=global_ids[:2],
                         global_buttons={action: _seamless_uuid(node)
                                         for action, node in new_buttons.items()})
-        cmds.setAttr(root + '.mcaSeamlessRig', json.dumps(metadata), type='string')
+        plug, _ = _seamless_read_attribute(root, 'seamlessRig', 'mcaSeamlessRig')
+        cmds.setAttr(plug, json.dumps(metadata), type='string')
     except Exception:
         cmds.undoInfo(closeChunk=True)
         if changed:
@@ -2484,17 +2526,19 @@ def seamless_upgrade_v1(root, old_metadata):
 
 def seamless_activate():
     """Rebind scene mesh buttons for this Maya session; safe to call again."""
-    previous = getattr(cmds, '_mca_seamless_dispatcher', None)
+    previous = (getattr(cmds, '_seamless_dispatcher', None) or
+                getattr(cmds, '_mca_seamless_dispatcher', None))
     if previous:
         previous.stop()
     dispatcher = SeamlessMeshClickDispatcher(seamless_execute_action)
-    for plug in cmds.ls('*.mcaSeamlessRig', long=True, recursive=True) or []:
-        root = plug.rsplit('.', 1)[0]
-        metadata = json.loads(cmds.getAttr(plug))
+    for root in _seamless_rig_roots():
+        _, raw = _seamless_read_attribute(root, 'seamlessRig', 'mcaSeamlessRig')
+        metadata = json.loads(raw)
         if metadata.get('version') == 1:
             metadata = seamless_upgrade_v1(root, metadata)
         if metadata.get('version') != 2:
             raise ValueError('Unsupported seamless rig version: ' + root)
+        _seamless_migrate_rig_attributes(root)
         _seamless_reposition_global_buttons(root, metadata)
         root_id = _seamless_uuid(root)
         for index, limb in enumerate(metadata['limbs']):
@@ -2503,7 +2547,7 @@ def seamless_activate():
         for action, button_id in metadata['global_buttons'].items():
             dispatcher.register(_seamless_node(button_id), (root_id, None, action))
     dispatcher.start()
-    cmds._mca_seamless_dispatcher = dispatcher
+    cmds._seamless_dispatcher = dispatcher
     return dispatcher
 
 
@@ -2546,8 +2590,9 @@ def seamless_execute_action(payload, selected_before_click=None):
     try:
         root_id, limb_index, action = payload
         root = _seamless_node(root_id)
-        metadata = json.loads(cmds.getAttr(root + '.mcaSeamlessRig'))
-        key = bool(getattr(cmds, '_mca_seamless_key', False))
+        _, raw = _seamless_read_attribute(root, 'seamlessRig', 'mcaSeamlessRig')
+        metadata = json.loads(raw)
+        key = bool(getattr(cmds, '_seamless_key', getattr(cmds, '_mca_seamless_key', False)))
         if action in ('FK', 'IK', 'RESTORE'):
             if limb_index is None:
                 raise ValueError('A limb button must identify its limb.')
@@ -2563,8 +2608,8 @@ def seamless_execute_action(payload, selected_before_click=None):
                 pole = tuple(_seamless_node(identifier) for identifier in limb['pole'])
                 seamless_switch_ik(switch, bindings, observed, pole=pole, key=key)
             return
-        plug = root + '.mcaSeamlessPoses'
-        library = cmds.getAttr(plug) or '{}'
+        plug, library = _seamless_read_attribute(root, 'seamlessPoses', 'mcaSeamlessPoses')
+        library = library or '{}'
         if action == 'RESTORE':
             pose = seamless_pose_library_get(library, 'original')
             seamless_apply_pose(seamless_filter_pose(pose, limb['controls']), key=key)
@@ -2642,6 +2687,7 @@ SEAMLESS_RUNTIME_NAMES = (
     'seamless_control_target_matrix', 'seamless_world_matrices_match',
     'seamless_switch_fk', 'seamless_pole_vector_position', 'seamless_switch_ik',
     'SeamlessMeshClickDispatcher', 'seamless_execute_action', 'seamless_scene_activate',
+    '_seamless_read_attribute', '_seamless_rig_roots',
 )
 SEAMLESS_RUNTIME_HEADER = '''"""Stored seamless FK/IK button runtime. Generated; do not edit by hand."""
 import json
@@ -2671,9 +2717,10 @@ except Exception as exc:
 def _seamless_root_controls():
     """Return every M_root_CTL that belongs to a saved seamless rig."""
     result = []
-    for plug in cmds.ls('*.mcaSeamlessRig', long=True, recursive=True) or []:
+    for root in _seamless_rig_roots():
         try:
-            metadata = json.loads(cmds.getAttr(plug) or '{}')
+            _, raw = _seamless_read_attribute(root, 'seamlessRig', 'mcaSeamlessRig')
+            metadata = json.loads(raw or '{}')
         except (TypeError, ValueError):
             continue
         for identifier in metadata.get('controls', []):
@@ -2688,16 +2735,17 @@ def _seamless_root_controls():
 
 def seamless_scene_activate():
     """Rebind saved mesh buttons using only code stored inside the scene."""
-    previous = getattr(cmds, '_mca_seamless_dispatcher', None)
+    previous = (getattr(cmds, '_seamless_dispatcher', None) or
+                getattr(cmds, '_mca_seamless_dispatcher', None))
     if previous:
         try:
             previous.stop()
         except Exception:
             pass
     dispatcher = SeamlessMeshClickDispatcher(seamless_execute_action)
-    for plug in cmds.ls('*.mcaSeamlessRig', long=True, recursive=True) or []:
-        root = plug.rsplit('.', 1)[0]
-        metadata = json.loads(cmds.getAttr(plug))
+    for root in _seamless_rig_roots():
+        _, raw = _seamless_read_attribute(root, 'seamlessRig', 'mcaSeamlessRig')
+        metadata = json.loads(raw)
         if metadata.get('version') != 2:
             # Version 1 rigs are upgraded by the tool, never at file load.
             continue
@@ -2708,15 +2756,15 @@ def seamless_scene_activate():
         for action, button_id in metadata['global_buttons'].items():
             dispatcher.register(_seamless_node(button_id), (root_id, None, action))
     dispatcher.start()
-    cmds._mca_seamless_dispatcher = dispatcher
+    cmds._seamless_dispatcher = dispatcher
     return dispatcher
 
 
 def _seamless_source_path(path=None):
     """Return a readable path of this script, even when run without __file__.
 
-    MCA Editor execs the file contents compiled as ``<mca_editor>``, so neither
-    ``__file__`` nor the compiled filename is a real path. The script folders on
+    The host editor execs the file contents under a placeholder filename, so
+    neither ``__file__`` nor the compiled filename is a real path. The script folders on
     ``sys.path`` are searched for this file as well, and a copy that defines the
     whole runtime is preferred over any other readable copy.
     """
@@ -2776,7 +2824,7 @@ def seamless_embed_runtime(root_controls=None):
     The code lives in a string attribute, which the Channel Box cannot show, so
     a companion boolean ``seamlessAutoRun`` is added to the Channel Box and
     switches the automatic activation on or off. Attributes and script nodes
-    written under the earlier mca-prefixed names are removed.
+    written under the earlier prefixed names are removed.
     """
     targets = list(root_controls) if root_controls else _seamless_root_controls()
     if not targets:
@@ -2815,7 +2863,7 @@ def seamless_activate_from_scene():
         code = cmds.getAttr(plug) or ''
         if not code.strip():
             continue
-        namespace = {'__name__': 'mcaSeamlessRuntime'}
+        namespace = {'__name__': 'seamlessRuntime'}
         exec(compile(code, node + '.' + SEAMLESS_RUNTIME_ATTRIBUTE, 'exec'), namespace)
         return namespace['seamless_scene_activate']()
     raise ValueError('No stored seamless runtime was found on M_root_CTL.')
@@ -2859,8 +2907,9 @@ class Dialog(QtWidgets.QDialog):
         form.addRow('Switch distance / limb length', self.switch_distance)
         form.addRow('Right placement local 180° axis', self.right_flip_axis)
         self.key_changes = QtWidgets.QCheckBox('Key changed controls and switch')
-        self.key_changes.setChecked(bool(getattr(cmds, '_mca_seamless_key', False)))
-        self.key_changes.toggled.connect(lambda enabled: setattr(cmds, '_mca_seamless_key', enabled))
+        self.key_changes.setChecked(bool(getattr(cmds, '_seamless_key',
+                                                   getattr(cmds, '_mca_seamless_key', False))))
+        self.key_changes.toggled.connect(lambda enabled: setattr(cmds, '_seamless_key', enabled))
         form.addRow('Animation', self.key_changes)
         layout.addWidget(QtWidgets.QLabel(
             'Standalone builder: controller hierarchy and procedural curve shapes are defined in this script. '
