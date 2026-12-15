@@ -13,6 +13,14 @@ def short(node):
     return node.rsplit('|', 1)[-1]
 
 
+def joints_under(node):
+    """Return the node itself (when a joint) plus every descendant joint."""
+    joints = cmds.listRelatives(node, allDescendents=True, fullPath=True, type='joint') or []
+    if cmds.nodeType(node) == 'joint':
+        joints.append((cmds.ls(node, long=True) or [node])[0])
+    return list(dict.fromkeys(joints))
+
+
 def compare(root, drivers, source_suffix, env_suffix):
     if not root or not cmds.objExists(root):
         raise ValueError('Load a valid env root.')
@@ -79,18 +87,25 @@ class Dialog(QtWidgets.QDialog):
         self.env_suffix = QtWidgets.QLineEdit('_env')
         form.addWidget(QtWidgets.QLabel('Env root'), 0, 0)
         form.addWidget(self.root, 0, 1)
-        button = QtWidgets.QPushButton('Load selected env root')
+        button = QtWidgets.QPushButton('Load selected env')
         button.clicked.connect(self.load_root)
         form.addWidget(button, 0, 2)
-        form.addWidget(QtWidgets.QLabel('Driver suffix'), 1, 0)
-        form.addWidget(self.source_suffix, 1, 1)
-        form.addWidget(QtWidgets.QLabel('Env suffix'), 2, 0)
-        form.addWidget(self.env_suffix, 2, 1)
+        self.skeleton = QtWidgets.QLineEdit()
+        self.skeleton.setReadOnly(True)
+        form.addWidget(QtWidgets.QLabel('Skeleton root'), 1, 0)
+        form.addWidget(self.skeleton, 1, 1)
+        button = QtWidgets.QPushButton('Load selected skeleton')
+        button.clicked.connect(self.load_skeleton)
+        form.addWidget(button, 1, 2)
+        form.addWidget(QtWidgets.QLabel('Driver suffix'), 2, 0)
+        form.addWidget(self.source_suffix, 2, 1)
+        form.addWidget(QtWidgets.QLabel('Env suffix'), 3, 0)
+        form.addWidget(self.env_suffix, 3, 1)
         button = QtWidgets.QPushButton('Load selected drv joints')
         button.clicked.connect(self.load_drivers)
-        form.addWidget(button, 3, 1)
+        form.addWidget(button, 4, 1)
         self.driver_label = QtWidgets.QLabel('0 joints loaded')
-        form.addWidget(self.driver_label, 3, 2)
+        form.addWidget(self.driver_label, 4, 2)
         self.offset = QtWidgets.QCheckBox('Maintain offset (preserve current pose)')
         self.offset.setChecked(True)
         layout.addWidget(self.offset)
@@ -100,7 +115,7 @@ class Dialog(QtWidgets.QDialog):
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table)
-        self.info = QtWidgets.QLabel('Load the env root, then load selected driver joints and compare.')
+        self.info = QtWidgets.QLabel('Load the env root and the skeleton root (or selected driver joints), then compare.')
         layout.addWidget(self.info)
         buttons = QtWidgets.QHBoxLayout()
         layout.addLayout(buttons)
@@ -116,22 +131,38 @@ class Dialog(QtWidgets.QDialog):
             return
         self.root.setText(selection[0])
 
+    def load_skeleton(self):
+        selection = cmds.ls(selection=True, long=True) or []
+        if len(selection) != 1 or cmds.nodeType(selection[0]) not in ('joint', 'transform'):
+            QtWidgets.QMessageBox.warning(self, 'Selection', 'Select one skeleton root joint or group.')
+            return
+        joints = joints_under(selection[0])
+        if not joints:
+            QtWidgets.QMessageBox.warning(self, 'Selection', 'No joints found under the selected skeleton root.')
+            return
+        self.skeleton.setText(selection[0])
+        self.set_drivers(joints, 'skeleton hierarchy')
+
+    def set_drivers(self, joints, mode):
+        self.drivers = list(dict.fromkeys(joints))
+        self.driver_label.setText('{} joints loaded ({})'.format(len(self.drivers), mode))
+
     def load_drivers(self):
         selection = cmds.ls(selection=True, long=True, type='joint') or []
         if not selection:
             QtWidgets.QMessageBox.warning(self, 'Selection', 'Select one or more driver joints.')
             return
-        self.drivers = list(dict.fromkeys(selection))
-        self.driver_label.setText('{} joints loaded'.format(len(self.drivers)))
+        self.skeleton.setText('')
+        self.set_drivers(selection, 'selected joints')
 
     def parameters(self):
-        return (self.root.text(), tuple(self.drivers), self.source_suffix.text(), self.env_suffix.text())
+        return (self.root.text(), tuple(self.drivers), self.source_suffix.text(), self.env_suffix.text(), self.skeleton.text())
 
     def scan(self):
         try:
             if not self.drivers:
                 raise ValueError('Load at least one driver joint.')
-            self.rows = compare(*self.parameters())
+            self.rows = compare(*self.parameters()[:4])
         except Exception as exc:
             self.rows = []
             self.table.setRowCount(0)
