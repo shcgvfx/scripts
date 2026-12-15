@@ -1,34 +1,78 @@
 # -*- coding: utf-8 -*-
-"""Build finger control rotation graphs for matching joints in Maya."""
+"""Build finger control rotation graphs for matching joints in Maya.
+
+All naming assumptions and the offset search scope are configurable from the
+dialog, so rigs with other suffixes or other hierarchies can be used without
+editing this file.
+"""
 import re
 
 import maya.cmds as cmds
 
-WINDOW = "mcaFingerFollowGraphDialog"
-FOLLOW = "L_wrist_ctl"
+WINDOW = "FingerFollowGraphDialog"
+FOLLOW = "L_finger_ctl_grp"
 SWITCH = "L_arm_IK_FK_switch"
 WRIST_JOINTS = ""
+
+OFFSET_SUFFIX = "_offset"
+CONTROL_SUFFIXES = "_ctl; _control"
+JOINT_SUFFIX = "_drv_jnt"
+IGNORE_TOKENS = "_drv; _placement; _grp"
+MULTIPLIER_PREFIX = "FRotate"
+OLD_GRAPH_PATTERN = r"_(?:rotate|translate)_[XYZ]_to_(?:offset_)?translate[XYZ]_md$"
+NEW_NODE_PATTERN = "{control}_ctl_rotate{src}_to_joint_rotate{dst}_md"
+VERSION = "configurable names v4"
 
 
 def _leaf(node):
     return node.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
 
 
-def _key(name):
-    name = _leaf(name).lower()
-    suffix = re.compile(
-        r"(?:_drv_?jnt|_?offset|_?placement|_?grp|_?ctl|_?control|_?jnt|_?joint|_?env)$"
-    )
-    while True:
-        stripped = suffix.sub("", name)
-        if stripped == name:
-            break
-        name = stripped
-    return re.sub(r"[^a-z0-9]", "", name)
-
-
 def _split_names(value):
     return [item.strip() for item in re.split(r"[;,\n]+", value or "") if item.strip()]
+
+
+def _normalize_suffix(value):
+    suffix = (value or "").strip()
+    if suffix and not suffix.startswith("_"):
+        suffix = "_" + suffix
+    return suffix
+
+
+def _naming(offset_suffix=OFFSET_SUFFIX, control_suffixes=CONTROL_SUFFIXES,
+            joint_suffix=JOINT_SUFFIX, ignore_tokens=IGNORE_TOKENS):
+    return {
+        "offset_suffix": _normalize_suffix(offset_suffix),
+        "control_suffixes": [_normalize_suffix(item)
+                             for item in _split_names(control_suffixes)],
+        "joint_suffix": _normalize_suffix(joint_suffix),
+        "ignore_tokens": [_normalize_suffix(item)
+                          for item in _split_names(ignore_tokens)],
+    }
+
+
+def _match_suffix(leaf, suffixes):
+    """Return the first suffix the leaf ends with (case-insensitive)."""
+    lowered = leaf.lower()
+    for suffix in suffixes:
+        if suffix and lowered.endswith(suffix):
+            return suffix
+    return None
+
+
+def _base_key(name, suffix, ignore_tokens):
+    """Normalised core name: drop the role suffix and trailing ignore tokens."""
+    leaf = _leaf(name).lower()
+    if suffix and leaf.endswith(suffix):
+        leaf = leaf[:-len(suffix)]
+    changed = True
+    while changed:
+        changed = False
+        for token in ignore_tokens:
+            if token and leaf.endswith(token):
+                leaf = leaf[:-len(token)]
+                changed = True
+    return re.sub(r"[^a-z0-9]", "", leaf)
 
 
 def _resolve_many(names, label):
@@ -45,13 +89,18 @@ def _resolve_many(names, label):
     return result
 
 
-def _control_for_offset(offset):
+def _control_for_offset(offset, naming):
+    suffixes = [item for item in naming["control_suffixes"] if item]
+    if not suffixes:
+        return None
     descendants = cmds.listRelatives(offset, allDescendents=True,
                                      fullPath=True, type="transform") or []
-    key = _key(offset)
-    candidates = [node for node in descendants
-                  if _key(node) == key
-                  and re.search(r"(?:_ctl|_control)$", _leaf(node), re.IGNORECASE)]
+    key = _base_key(offset, naming["offset_suffix"], naming["ignore_tokens"])
+    candidates = []
+    for node in descendants:
+        matched = _match_suffix(_leaf(node), suffixes)
+        if matched and _base_key(node, matched, naming["ignore_tokens"]) == key:
+            candidates.append(node)
     if not candidates:
         return None
     candidates.sort(key=lambda node: node.count("|"))
@@ -60,9 +109,20 @@ def _control_for_offset(offset):
     return nearest[0] if len(nearest) == 1 else None
 
 
-def discover(follow_names=None, switch_name=SWITCH, wrist_names=None):
-    follows = _resolve_many([FOLLOW] if follow_names is None else follow_names,
-                            "FOLLOW group")
+def discover(follow_names=None, switch_name=SWITCH, wrist_names=None, naming=None,
+             search_all_offsets=False):
+    naming = naming or _naming()
+    offset_suffix = naming["offset_suffix"]
+    if not offset_suffix:
+        raise RuntimeError("Enter the offset name suffix.")
+    if not [item for item in naming["control_suffixes"] if item]:
+        raise RuntimeError("Enter at least one control name suffix.")
+
+    if search_all_offsets:
+        follows = []
+    else:
+        follows = _resolve_many([FOLLOW] if follow_names is None else follow_names,
+                                "FOLLOW group")
     wrists = [] if wrist_names is None else wrist_names
     switches = cmds.ls(switch_name, long=True) or []
     if len(switches) != 1:
@@ -70,14 +130,23 @@ def discover(follow_names=None, switch_name=SWITCH, wrist_names=None):
             switch_name, len(switches)))
     switch = switches[0]
 
+    if search_all_offsets:
+        candidates_nodes = cmds.ls(type="transform", long=True) or []
+    else:
+        candidates_nodes = []
+        for follow in follows:
+            candidates_nodes.extend(cmds.listRelatives(
+                follow, allDescendents=True, fullPath=True, type="transform") or [])
     offsets = []
-    for follow in follows:
-        descendants = cmds.listRelatives(follow, allDescendents=True,
-                                         fullPath=True, type="transform") or []
-        offsets.extend(node for node in descendants
-                       if "offset" in _leaf(node).lower() and node not in offsets)
+    for node in candidates_nodes:
+        if _leaf(node).lower().endswith(offset_suffix) and node not in offsets:
+            offsets.append(node)
     if not offsets:
-        raise RuntimeError("No *_offset transforms found under FOLLOW group(s).")
+        raise RuntimeError(
+            "No transforms ending with '{}' found {}. Tick 'Search offsets in the "
+            "whole scene' if they are not under the FOLLOW group(s).".format(
+                offset_suffix,
+                "in the scene" if search_all_offsets else "under FOLLOW group(s)"))
 
     joints = cmds.ls(type="joint", long=True) or []
     if wrists:
@@ -91,20 +160,44 @@ def discover(follow_names=None, switch_name=SWITCH, wrist_names=None):
                                              fullPath=True, type="joint") or [])
         joints = [joint for joint in joints if joint in scoped]
 
+    joint_suffix = naming["joint_suffix"]
+    if joint_suffix:
+        joints = [joint for joint in joints
+                  if _leaf(joint).lower().endswith(joint_suffix)]
+        if not joints:
+            raise RuntimeError("No joints end with suffix: " + joint_suffix)
+    tokens = naming["ignore_tokens"]
+
+    def offset_key(node):
+        return _base_key(node, offset_suffix, tokens)
+
+    def joint_key(node):
+        return _base_key(node, joint_suffix, tokens)
+
     offset_counts = {}
     for offset in offsets:
-        offset_counts[_key(offset)] = offset_counts.get(_key(offset), 0) + 1
+        offset_counts[offset_key(offset)] = offset_counts.get(offset_key(offset), 0) + 1
 
     pairs = []
+    reasons = {}
     for offset in sorted(offsets):
-        control = _control_for_offset(offset)
-        candidates = [joint for joint in joints if _key(joint) == _key(offset)]
-        if len(candidates) == 1 and offset_counts[_key(offset)] == 1:
+        control = _control_for_offset(offset, naming)
+        candidates = [joint for joint in joints if joint_key(joint) == offset_key(offset)]
+        if len(candidates) == 1 and offset_counts[offset_key(offset)] == 1:
             joint = candidates[0]
             pairs.append((offset, control, joint))
+            reasons[offset] = ""
         else:
             pairs.append((offset, control, None))
-    return follows, switch, pairs
+            if offset_counts[offset_key(offset)] != 1:
+                reasons[offset] = "DUPLICATE OFFSET KEY ({})".format(
+                    offset_counts[offset_key(offset)])
+            elif not candidates:
+                reasons[offset] = "NO JOINT MATCH (joint suffix {})".format(
+                    joint_suffix or "any")
+            else:
+                reasons[offset] = "AMBIGUOUS: {} JOINTS".format(len(candidates))
+    return follows, switch, pairs, reasons
 
 
 def _plug(node, attribute):
@@ -146,22 +239,39 @@ def _same_plug(first, second):
     return first_attr == second_attr and bool(set(first_nodes) & set(second_nodes))
 
 
-def _is_old_follow_graph(source):
-    if not source or "." not in source:
+def _compile_pattern(pattern, label):
+    if not pattern:
+        return None
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise RuntimeError("Invalid {} regex: {}".format(label, exc))
+
+
+def _is_old_follow_graph(source, pattern):
+    if pattern is None or not source or "." not in source:
         return False
     node = source.rsplit(".", 1)[0]
     if not cmds.objExists(node) or cmds.nodeType(node) != "multiplyDivide":
         return False
-    return bool(re.search(
-        r"_(?:rotate|translate)_[XYZ]_to_(?:offset_)?translate[XYZ]_md$",
-        _leaf(node), re.IGNORECASE))
+    return bool(pattern.search(_leaf(node)))
 
 
-def _multiplier_name(source_axis):
-    return "FRotate" + source_axis
+def _multiplier_name(prefix, source_axis):
+    return (prefix or "") + source_axis
 
 
-def _is_configured(control, switch, joint, source_axis, destination_axis):
+def _node_name(pattern, control, source_axis, destination_axis):
+    try:
+        return pattern.format(control=_leaf(control), src=source_axis,
+                              dst=destination_axis)
+    except (IndexError, KeyError, ValueError):
+        return "{}_ctl_rotate{}_to_joint_rotate{}_md".format(
+            _leaf(control), source_axis, destination_axis)
+
+
+def _is_configured(control, switch, joint, source_axis, destination_axis,
+                   multiplier_attr):
     destination = _plug(joint, "rotate" + destination_axis)
     output = _upstream_source(destination)
     if not output:
@@ -169,7 +279,7 @@ def _is_configured(control, switch, joint, source_axis, destination_axis):
     node = output.rsplit(".", 1)[0]
     if not cmds.objExists(node) or cmds.nodeType(node) != "multiplyDivide":
         return False
-    factor = _plug(switch, _multiplier_name(source_axis))
+    factor = _plug(switch, multiplier_attr)
     return (
         cmds.getAttr(node + ".operation") == 1
         and _same_plug(output, node + ".outputX")
@@ -184,8 +294,8 @@ class Dialog:
         if cmds.window(WINDOW, exists=True):
             cmds.deleteUI(WINDOW)
         self.rows = []
-        self.window = cmds.window(WINDOW, title="Finger Follow Graph - Preview",
-                                  widthHeight=(900, 620), topLeftCorner=(100, 100))
+        self.window = cmds.window(WINDOW, title="Finger Follow Graph - Preview [" + VERSION + "]",
+                                  widthHeight=(980, 800), topLeftCorner=(100, 40))
         root = cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
         cmds.text(label="ctl position matches joint; ctl.rotate × switch multiplier → jnt.rotate",
                   align="left")
@@ -199,6 +309,33 @@ class Dialog:
         self.switch_field = cmds.textFieldButtonGrp(
             label="SWITCH multiplier node", text=SWITCH,
             buttonLabel="Use selected", buttonCommand=lambda *_: self.set_switch_selection())
+        self.search_all_offsets = cmds.checkBox(
+            label="Search offsets in the whole scene (ignore FOLLOW hierarchy)",
+            value=False, changeCommand=lambda *_: self.refresh())
+
+        cmds.text(label="Naming rules (edit when the rig uses other suffixes)",
+                  align="left")
+        self.offset_suffix_field = cmds.textFieldGrp(
+            label="Offset name suffix", text=OFFSET_SUFFIX,
+            changeCommand=lambda *_: self.refresh())
+        self.control_suffix_field = cmds.textFieldGrp(
+            label="Control name suffix(es)", text=CONTROL_SUFFIXES,
+            changeCommand=lambda *_: self.refresh())
+        self.joint_suffix_field = cmds.textFieldGrp(
+            label="Joint name suffix", text=JOINT_SUFFIX,
+            changeCommand=lambda *_: self.refresh())
+        self.ignore_tokens_field = cmds.textFieldGrp(
+            label="Ignore trailing tokens", text=IGNORE_TOKENS,
+            changeCommand=lambda *_: self.refresh())
+        self.multiplier_prefix_field = cmds.textFieldGrp(
+            label="Multiplier attribute prefix", text=MULTIPLIER_PREFIX,
+            changeCommand=lambda *_: self.source_axis_changed())
+        self.old_graph_field = cmds.textFieldGrp(
+            label="Old translate graph regex", text=OLD_GRAPH_PATTERN,
+            changeCommand=lambda *_: self.refresh())
+        self.new_node_field = cmds.textFieldGrp(
+            label="New multiply node name pattern", text=NEW_NODE_PATTERN,
+            changeCommand=lambda *_: self.refresh())
 
         cmds.rowLayout(numberOfColumns=4, adjustableColumn=2)
         cmds.text(label="CTL rotate axis:", align="left")
@@ -214,8 +351,8 @@ class Dialog:
         cmds.setParent(root)
 
         self.multiplier_attr_field = cmds.textFieldGrp(
-            label="Switch multiplier attribute (auto from ctl rotate axis)",
-            text="FRotateX", editable=False)
+            label="Switch multiplier attribute (prefix + ctl rotate axis)",
+            text=MULTIPLIER_PREFIX + "X", editable=False)
         self.multiplier = cmds.floatFieldGrp(
             label="Multiplier value", numberOfFields=1, value1=1.0, precision=4)
         self.match_position = cmds.checkBox(
@@ -223,7 +360,7 @@ class Dialog:
             value=True)
         cmds.text(label=("Rotation only changes the joint rotation. Controller translate is used "
                          "for joint-position matching, not as a rotation input."), align="left")
-        cmds.scrollLayout(height=345, childResizable=True)
+        cmds.scrollLayout(height=280, childResizable=True)
         self.body = cmds.columnLayout(adjustableColumn=True, rowSpacing=3)
         self.refresh()
         cmds.setParent(root)
@@ -239,19 +376,36 @@ class Dialog:
     def _axis(self, field):
         return cmds.optionMenu(field, query=True, value=True)
 
+    def _text(self, field):
+        return cmds.textFieldGrp(field, query=True, text=True)
+
     def _read_names(self, field):
         return _split_names(cmds.textFieldButtonGrp(field, query=True, text=True))
+
+    def _naming(self):
+        return _naming(self._text(self.offset_suffix_field),
+                       self._text(self.control_suffix_field),
+                       self._text(self.joint_suffix_field),
+                       self._text(self.ignore_tokens_field))
+
+    def _multiplier_attr(self):
+        return _multiplier_name(self._text(self.multiplier_prefix_field),
+                                self._axis(self.source_axis_menu))
+
+    def _old_pattern(self):
+        return _compile_pattern(self._text(self.old_graph_field).strip(),
+                                "old translate graph")
 
     def discover(self):
         switch_names = self._read_names(self.switch_field)
         if len(switch_names) != 1:
             raise RuntimeError("Enter exactly one SWITCH node name.")
         return discover(self._read_names(self.follow_field), switch_names[0],
-                        self._read_names(self.wrist_field))
+                        self._read_names(self.wrist_field), self._naming(),
+                        cmds.checkBox(self.search_all_offsets, query=True, value=True))
 
     def refresh_multiplier(self):
-        axis = self._axis(self.source_axis_menu)
-        attribute = _multiplier_name(axis)
+        attribute = self._multiplier_attr()
         cmds.textFieldGrp(self.multiplier_attr_field, edit=True, text=attribute)
         switch_names = self._read_names(self.switch_field)
         value = 1.0
@@ -292,10 +446,11 @@ class Dialog:
             cmds.deleteUI(child)
         self.rows = []
         try:
-            _, switch, pairs = self.discover()
+            _, switch, pairs, reasons = self.discover()
+            self._old_pattern()
             source_axis = self._axis(self.source_axis_menu)
             destination_axis = self._axis(self.destination_axis_menu)
-            multiplier_attr = _multiplier_name(source_axis)
+            multiplier_attr = self._multiplier_attr()
             cmds.textFieldGrp(self.multiplier_attr_field, edit=True, text=multiplier_attr)
             if not _has_attr(switch, multiplier_attr):
                 cmds.setParent(self.body)
@@ -307,14 +462,15 @@ class Dialog:
                 if joint:
                     used_joints.add(joint)
                 if not joint:
-                    status = "NO UNIQUE JOINT MATCH"
+                    status = reasons.get(offset) or "NO UNIQUE JOINT MATCH"
                 elif not control:
                     status = "NO UNIQUE CTL UNDER OFFSET"
                 elif duplicate:
                     status = "DUPLICATE JOINT; skipped"
                 else:
                     destination = _plug(joint, "rotate" + destination_axis)
-                    if _is_configured(control, switch, joint, source_axis, destination_axis):
+                    if _is_configured(control, switch, joint, source_axis,
+                                      destination_axis, multiplier_attr):
                         status = "configured; skip"
                     elif _source(destination):
                         status = "joint rotate input exists; replace"
@@ -341,10 +497,14 @@ class Dialog:
 
     def build(self):
         try:
-            _, switch, pairs = self.discover()
+            _, switch, pairs, _ = self.discover()
+            old_pattern = self._old_pattern()
+            new_node_pattern = self._text(self.new_node_field) or NEW_NODE_PATTERN
             source_axis = self._axis(self.source_axis_menu)
             destination_axis = self._axis(self.destination_axis_menu)
-            multiplier_attr = _multiplier_name(source_axis)
+            multiplier_attr = self._multiplier_attr()
+            if not multiplier_attr:
+                raise RuntimeError("Enter a multiplier attribute prefix.")
             multiplier_value = cmds.floatFieldGrp(self.multiplier, query=True, value1=True)
             preview_pairs = [(row["offset"], row["control"], row["joint"])
                              for row in self.rows]
@@ -383,7 +543,7 @@ class Dialog:
             work = [(offset, control, joint, row)
                     for offset, control, joint, row in valid
                     if not _is_configured(control, switch, joint, source_axis,
-                                          destination_axis)]
+                                          destination_axis, multiplier_attr)]
             unlock = {joint: bool(row["unlock"] and
                                   cmds.checkBox(row["unlock"], query=True, value=True))
                       for _, _, joint, row in valid}
@@ -408,9 +568,6 @@ class Dialog:
                         raise RuntimeError("Cannot match ctl position; translate channels are locked/driven:\n"
                                            + "\n".join(blocked_translate))
 
-            replaced = [joint + ".rotate" + destination_axis
-                        for _, _, joint, _ in work
-                        if _source(_plug(joint, "rotate" + destination_axis))]
             removed_old = []
             cmds.undoInfo(openChunk=True, chunkName="BuildFingerControlRotateGraph")
             try:
@@ -428,7 +585,7 @@ class Dialog:
                         plug = _plug(joint, "translate" + axis)
                         direct = _source(plug)
                         upstream = _upstream_source(plug)
-                        if not _is_old_follow_graph(upstream):
+                        if not _is_old_follow_graph(upstream, old_pattern):
                             continue
                         old_node = upstream.rsplit(".", 1)[0]
                         if direct:
@@ -451,8 +608,9 @@ class Dialog:
                     if old:
                         cmds.disconnectAttr(old, destination)
                     multiply = cmds.createNode(
-                        "multiplyDivide", name="{}_ctl_rotate{}_to_joint_rotate{}_md".format(
-                            _leaf(control), source_axis, destination_axis))
+                        "multiplyDivide",
+                        name=_node_name(new_node_pattern, control, source_axis,
+                                        destination_axis))
                     cmds.connectAttr(_plug(control, "rotate" + source_axis),
                                      multiply + ".input1X")
                     cmds.connectAttr(multiplier_plug, multiply + ".input2X")
