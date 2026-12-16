@@ -827,10 +827,15 @@ def user_setup_block(module_path=None):
     module_path = module_path or module_folder()
     return '\n'.join([
         USER_SETUP_BEGIN,
+        'import os as _global_reset_bookmark_os',
         'import sys as _global_reset_bookmark_sys',
         "_global_reset_bookmark_path = r'" + module_path + "'",
-        'if _global_reset_bookmark_path not in _global_reset_bookmark_sys.path:',
-        '    _global_reset_bookmark_sys.path.insert(0, _global_reset_bookmark_path)',
+        'for _global_reset_bookmark_folder in (',
+        '        _global_reset_bookmark_path,',
+        '        _global_reset_bookmark_os.path.dirname(_global_reset_bookmark_path)):',
+        '    if (_global_reset_bookmark_folder and',
+        '            _global_reset_bookmark_folder not in _global_reset_bookmark_sys.path):',
+        '        _global_reset_bookmark_sys.path.insert(0, _global_reset_bookmark_folder)',
         'try:',
         '    import maya.utils as _global_reset_bookmark_utils',
         '    import ' + MODULE_NAME + ' as _global_reset_bookmark_module',
