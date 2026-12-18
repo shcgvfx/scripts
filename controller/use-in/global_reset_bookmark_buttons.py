@@ -2,7 +2,8 @@
 """Global reset all and bookmark buttons as letter controllers.
 
 A seamless rig keeps a pose library on its controls root and offers two
-global actions through seamless_fkik_builder.seamless_execute_action():
+global actions, RESET_ALL and BOOKMARK.  Both run from this file alone: the
+pose helpers live here, so no other module has to be installed or embedded:
 
 * RESET_ALL - puts the controls back to the pose stored as original.  Its
               scope dialog keeps or resets the global placement controls.
@@ -10,7 +11,7 @@ global actions through seamless_fkik_builder.seamless_execute_action():
               controls under a name, loads a saved bookmark again and stores
               the current pose as original.
 
-seamless_fkik_builder builds these two actions as polygon meshes.  This tool
+The rig builder can also build these two actions as polygon meshes.  This tool
 builds the same two actions as letter shaped controllers through
 controller/TYPE_CTL_Button.py, so they behave like every other CTL button:
 one text, one controller, one click.  The buttons are created under the
@@ -21,7 +22,6 @@ the string attribute typeCtlAction on the button controller and the pose
 library stays where the seamless rig keeps it, so the buttons survive save
 and reload and are rebound by activate().
 """
-import glob
 import json
 import math
 import os
@@ -43,31 +43,12 @@ USER_SETUP_END = '# END_GLOBAL_RESET_BOOKMARK_AUTO_ACTIVATE'
 # ---------------------------------------------------------------------------
 # Modules and node helpers
 # ---------------------------------------------------------------------------
-SKIP_FOLDERS = ('.git', '__pycache__', 'node_modules', '.venv', 'venv')
-
-
-def _search_tree(root, name, max_depth=6):
-    """Return the folder that holds name below root, looking a few levels down."""
-    root = os.path.abspath(root)
-    if not os.path.isdir(root):
-        return None
-    base = root.rstrip('/\\').count(os.sep)
-    try:
-        for current, dirs, files in os.walk(root):
-            if current.count(os.sep) - base >= max_depth:
-                dirs[:] = []
-            dirs[:] = [entry for entry in dirs
-                       if entry not in SKIP_FOLDERS and not entry.startswith('.')]
-            if name in files:
-                return current.replace('\\', '/')
-    except OSError:
-        return None
-    return None
-
-
 def module_folder():
-    """Return the folder of this tool, even when an editor runs it without __file__."""
-    name = MODULE_NAME + '.py'
+    """Return the folder of this file.
+
+    Only this file's own location is used; nothing searches for a controller
+    or scripts folder, because the scene carries the code it needs.
+    """
     candidates = [globals().get('__file__')]
     try:
         candidates.append(module_folder.__code__.co_filename)
@@ -76,48 +57,15 @@ def module_folder():
     module = sys.modules.get(__name__)
     if module is not None:
         candidates.append(getattr(module, '__file__', None))
-    folders = [entry for entry in sys.path if entry]
-    try:
-        folders.append(cmds.internalVar(userScriptDir=True))
-    except Exception:
-        pass
-    folders.append(os.getcwd())
-    # This tool sits in controller/use-in next to TYPE_CTL_Button.py, so both
-    # that folder and the controller folder above it are searched.
-    subfolders = ('', 'controller', 'use-in',
-                  os.path.join('controller', 'use-in'))
-    for folder in folders:
-        for subfolder in subfolders:
-            candidates.append(os.path.join(folder, subfolder, name))
-    documents = None
-    try:
-        documents = os.path.dirname(os.path.dirname(
-            cmds.internalVar(userAppDir=True).rstrip('/\\')))
-        for pattern in ('*/scripts/controller/' + name,
-                        '*/scripts/controller/use-in/' + name,
-                        '*/*/scripts/controller/' + name,
-                        '*/*/scripts/controller/use-in/' + name,
-                        '*/controller/' + name,
-                        '*/controller/use-in/' + name):
-            candidates.extend(sorted(glob.glob(os.path.join(documents, pattern))))
-    except Exception:
-        pass
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
             return os.path.dirname(os.path.abspath(candidate)).replace('\\', '/')
-    # Nothing on the usual paths: walk the script folders instead.
-    roots = list(folders)
-    if documents:
-        roots.append(documents)
-    for root in roots:
-        found = _search_tree(root, name)
-        if found:
-            return found
-    raise ValueError('Cannot locate controller/' + name + '; add the '
-                     'controller folder to sys.path.')
+    raise ValueError('Cannot locate this file on disk; run it from its own '
+                     'folder.')
 
 
 def _import(name, what):
+    """Return a module by name; only this file's own folder is added."""
     module = sys.modules.get(name)
     if module is not None:
         return module
@@ -126,16 +74,18 @@ def _import(name, what):
         return sys.modules[name]
     except ImportError:
         pass
-    folder = module_folder()
-    # The neighbours live either beside this tool or one folder above it.
-    for candidate in (folder, os.path.dirname(folder)):
+    try:
+        folder = module_folder()
+    except ValueError:
+        folder = None
+    for candidate in (folder, os.path.dirname(folder) if folder else None):
         if candidate and candidate not in sys.path:
             sys.path.insert(0, candidate)
     try:
         __import__(name)
     except ImportError as exc:
-        raise ValueError('The buttons need controller/' + name + ', which is '
-                         'not importable.') from exc
+        raise ValueError('The buttons need ' + name + ', which is not '
+                         'importable.') from exc
     return sys.modules[name]
 
 
@@ -144,9 +94,178 @@ def type_ctl_module():
     return _import('TYPE_CTL_Button', 'the letter buttons')
 
 
-def seamless_module():
-    """Return controller/seamless_fkik_builder.py, the owner of the actions."""
-    return _import('seamless_fkik_builder', 'the global actions')
+RIG_ATTRIBUTE = 'seamlessRig'
+POSE_ATTRIBUTE = 'seamlessPoses'
+
+
+def _attribute_names(node, name):
+    """Saved attribute names on node that hold name, current name first."""
+    try:
+        names = cmds.listAttr(node, userDefined=True) or []
+    except Exception:
+        return []
+    wanted = name.lower()
+    current = [attr for attr in names if attr.lower() == wanted]
+    prefixed = [attr for attr in names
+                if attr.lower().endswith(wanted) and attr.lower() != wanted]
+    return current + prefixed
+
+
+def _seamless_read_attribute(node, name):
+    """Return (plug, value) for a saved attribute, preferring the current name."""
+    failure = None
+    for attr in _attribute_names(node, name) or [name]:
+        plug = node + '.' + attr
+        try:
+            return plug, cmds.getAttr(plug)
+        except Exception as exc:
+            failure = exc
+    raise ValueError('Missing saved attribute on {}: {} ({})'.format(
+        node, name, failure))
+
+
+def _seamless_node(identifier):
+    matches = cmds.ls(identifier, long=True) or []
+    if len(matches) != 1:
+        raise ValueError('Saved rig node is missing or ambiguous: ' + str(identifier))
+    return matches[0]
+
+
+def seamless_pose_library_get(serialized, name):
+    try:
+        library = json.loads(serialized or '{}')
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Invalid pose library JSON.') from exc
+    if not isinstance(library, dict):
+        raise ValueError('Invalid pose library.')
+    result = library[name]
+    if not isinstance(result, list):
+        raise ValueError('Invalid saved pose.')
+    return result
+
+
+def seamless_pose_library_update(serialized, name, snapshot):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('Pose name must not be empty.')
+    try:
+        library = json.loads(serialized or '{}')
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Invalid pose library JSON.') from exc
+    if not isinstance(library, dict) or not isinstance(snapshot, list):
+        raise ValueError('Invalid pose library or snapshot.')
+    library[name.strip()] = snapshot
+    return json.dumps(library, ensure_ascii=False, allow_nan=False,
+                      sort_keys=True)
+
+
+def seamless_filter_pose(snapshot, control_ids):
+    wanted = set(control_ids)
+    if not wanted:
+        raise ValueError('Select at least one control.')
+    result = [entry for entry in snapshot if entry.get('uuid') in wanted]
+    if not result:
+        raise ValueError('The selected controls are not present in this pose.')
+    return result
+
+
+def seamless_capture_pose(nodes):
+    """Capture keyable scalar values on the given controls."""
+    result = []
+    seen = set()
+    for node in nodes:
+        matches = cmds.ls(node, long=True, type='transform') or []
+        if len(matches) != 1:
+            raise ValueError('Expected one pose control for {!r}; found {}.'.format(
+                node, len(matches)))
+        path = matches[0]
+        identifiers = cmds.ls(path, uuid=True) or []
+        if len(identifiers) != 1:
+            raise ValueError('Cannot identify pose control: ' + path)
+        identifier = identifiers[0]
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        values = {}
+        for attr in cmds.listAttr(path, keyable=True, scalar=True,
+                                  unlocked=True) or []:
+            plug = path + '.' + attr
+            if not cmds.getAttr(plug, settable=True):
+                continue
+            value = cmds.getAttr(plug)
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError('Unsupported or non-finite pose value: ' + plug)
+            values[attr] = value
+        result.append({'uuid': identifier, 'path': path, 'values': values})
+    return result
+
+
+def _prepare_pose_restore(snapshot):
+    """Resolve and validate every saved channel before modifying any of them."""
+    if not isinstance(snapshot, list):
+        raise ValueError('Invalid pose snapshot: expected a list of controls.')
+    writes, seen = [], set()
+    for entry in snapshot:
+        if not isinstance(entry, dict) or not isinstance(entry.get('uuid'), str):
+            raise ValueError('Invalid pose control record.')
+        values = entry.get('values')
+        if not isinstance(values, dict):
+            raise ValueError('Invalid pose channel record.')
+        matches = cmds.ls(entry['uuid'], long=True, type='transform') or []
+        if len(matches) != 1:
+            raise ValueError('Saved pose control is missing or ambiguous: '
+                             '{}'.format(entry.get('path', entry['uuid'])))
+        for attr, value in values.items():
+            if (not isinstance(attr, str) or not attr
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)):
+                raise ValueError('Invalid saved pose channel or value.')
+            plug = matches[0] + '.' + attr
+            if plug in seen:
+                raise ValueError('Duplicate saved pose channel: ' + plug)
+            seen.add(plug)
+            if not cmds.objExists(plug) or not cmds.getAttr(plug, settable=True):
+                raise ValueError('Saved pose channel is missing or cannot be '
+                                 'set: ' + plug)
+            writes.append((plug, value))
+    return writes
+
+
+def seamless_apply_pose(snapshot, key=False):
+    """Restore a checked snapshot as a single undoable operation."""
+    writes = _prepare_pose_restore(snapshot)
+    if not writes:
+        return
+    if not cmds.undoInfo(query=True, state=True):
+        raise ValueError('Enable Maya undo before restoring a pose.')
+    cmds.undoInfo(openChunk=True, chunkName='Restore FKIK Pose')
+    changed = False
+    try:
+        for plug, value in writes:
+            cmds.setAttr(plug, value)
+            changed = True
+            if key:
+                cmds.setKeyframe(plug)
+    except Exception:
+        cmds.undoInfo(closeChunk=True)
+        if changed:
+            cmds.undo()
+        raise
+    else:
+        cmds.undoInfo(closeChunk=True)
+
+
+class _PoseTools:
+    """The pose helpers of this file, shaped like the module they replace."""
+
+    _seamless_read_attribute = staticmethod(_seamless_read_attribute)
+    seamless_pose_library_get = staticmethod(seamless_pose_library_get)
+    seamless_pose_library_update = staticmethod(seamless_pose_library_update)
+    seamless_filter_pose = staticmethod(seamless_filter_pose)
+    seamless_capture_pose = staticmethod(seamless_capture_pose)
+    seamless_apply_pose = staticmethod(seamless_apply_pose)
+
+
+
 
 
 def leaf(node):
@@ -174,14 +293,18 @@ def _resolve(node, what):
 def rig_roots():
     """Every node that stores seamless rig metadata.
 
-    The lookup is handed to the seamless builder, so a rig saved under any
-    of its attribute names is found without repeating those names here.
+    The current attribute name is matched first; a scene that still stores the
+    metadata under a prefixed name is found by scanning the transforms.
     """
-    finder = getattr(seamless_module(), '_seamless_rig_roots', None)
-    if finder is None:
-        raise ValueError('controller/seamless_fkik_builder.py cannot list the '
-                         'rig roots; use the current version of that file.')
-    roots = finder() or []
+    roots = []
+    for plug in cmds.ls('*.' + RIG_ATTRIBUTE, long=True, recursive=True) or []:
+        root = plug.rsplit('.', 1)[0]
+        if root not in roots:
+            roots.append(root)
+    if not roots:
+        for node in cmds.ls(type='transform', long=True) or []:
+            if _attribute_names(node, RIG_ATTRIBUTE) and node not in roots:
+                roots.append(node)
     if not roots:
         raise ValueError('This scene has no seamless rig metadata.')
     return roots
@@ -400,14 +523,6 @@ def _report_state(dead, healed=None, dropped=0):
         pass
 
 
-def _supports_tolerant_run(module):
-    """True when the seamless builder offers the pose helpers this tool needs."""
-    return all(hasattr(module, name) for name in (
-        '_seamless_read_attribute', 'seamless_pose_library_get',
-        'seamless_pose_library_update', 'seamless_filter_pose',
-        'seamless_capture_pose', 'seamless_apply_pose'))
-
-
 def _run_global_action(module, root, action, selected_before_click):
     """Run a global action with the controls that exist in the scene now.
 
@@ -515,12 +630,7 @@ def execute_action(payload, selected_before_click=None):
             raise ValueError('Unknown global button action: ' + str(action))
         root = _resolve_root(payload,
                              getattr(cmds, '_type_ctl_current_button', None))
-        module = seamless_module()
-        if _supports_tolerant_run(module):
-            _run_global_action(module, root, action, selected_before_click)
-        else:
-            seamless_module().seamless_execute_action(
-                (root, None, action), selected_before_click)
+        _run_global_action(_PoseTools, root, action, selected_before_click)
     except Exception as exc:
         QtWidgets.QMessageBox.warning(None, 'Global Reset / Bookmark', str(exc))
 

@@ -24,7 +24,6 @@ TYPE_CTL_button_work switched on.  A click never raises and never opens a
 dialog: a button that cannot do its job writes one warning to the output
 and does nothing else.
 """
-import glob
 import json
 import math
 import os
@@ -379,6 +378,12 @@ def set_action(control, payload):
     if not cmds.objExists(plug):
         cmds.addAttr(control, longName=ACTION_ATTRIBUTE, dataType='string')
     cmds.setAttr(plug, json.dumps(payload, ensure_ascii=False), type='string')
+    # A new button means a new controller to activate, so the scene gets its
+    # own activation attribute right away instead of at the next manual run.
+    try:
+        refresh_scene_activation()
+    except Exception:
+        pass
 
 
 def read_action(control):
@@ -1012,31 +1017,13 @@ class Dialog(QtWidgets.QDialog):
 # ---------------------------------------------------------------------------
 # Automatic activation across scenes and Maya restarts
 # ---------------------------------------------------------------------------
-SKIP_FOLDERS = ('.git', '__pycache__', 'node_modules', '.venv', 'venv')
-
-
-def _search_tree(root, name, max_depth=6):
-    """Return the folder that holds name below root, looking a few levels down."""
-    root = os.path.abspath(root)
-    if not os.path.isdir(root):
-        return None
-    base = root.rstrip('/\\').count(os.sep)
-    try:
-        for current, dirs, files in os.walk(root):
-            if current.count(os.sep) - base >= max_depth:
-                dirs[:] = []
-            dirs[:] = [entry for entry in dirs
-                       if entry not in SKIP_FOLDERS and not entry.startswith('.')]
-            if name in files:
-                return current.replace('\\', '/')
-    except OSError:
-        return None
-    return None
-
-
 def module_folder():
-    """Return the folder of this file, even when an editor runs it without __file__."""
-    name = 'TYPE_CTL_Button.py'
+    """Return the folder of this file.
+
+    Only this file's own location is used.  Nothing here searches for a
+    controller or scripts folder, because the scene carries the code it needs
+    and never has to find a folder on another machine.
+    """
     candidates = [globals().get('__file__')]
     try:
         candidates.append(module_folder.__code__.co_filename)
@@ -1045,46 +1032,11 @@ def module_folder():
     module = sys.modules.get(__name__)
     if module is not None:
         candidates.append(getattr(module, '__file__', None))
-    folders = [entry for entry in sys.path if entry]
-    try:
-        folders.append(cmds.internalVar(userScriptDir=True))
-    except Exception:
-        pass
-    folders.append(os.getcwd())
-    # This file may sit in controller/use-in, so those folders are searched
-    # as well; otherwise a startup block that only knows the controller
-    # folder cannot import it and no button is rebound after a restart.
-    subfolders = ('', 'controller', 'use-in',
-                  os.path.join('controller', 'use-in'))
-    for folder in folders:
-        for subfolder in subfolders:
-            candidates.append(os.path.join(folder, subfolder, name))
-    documents = None
-    try:
-        documents = os.path.dirname(os.path.dirname(
-            cmds.internalVar(userAppDir=True).rstrip('/\\')))
-        for pattern in ('*/scripts/controller/' + name,
-                        '*/scripts/controller/use-in/' + name,
-                        '*/*/scripts/controller/' + name,
-                        '*/*/scripts/controller/use-in/' + name,
-                        '*/controller/' + name,
-                        '*/controller/use-in/' + name):
-            candidates.extend(sorted(glob.glob(os.path.join(documents, pattern))))
-    except Exception:
-        pass
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
             return os.path.dirname(os.path.abspath(candidate)).replace('\\', '/')
-    # Nothing on the usual paths: walk the script folders instead.
-    roots = list(folders)
-    if documents:
-        roots.append(documents)
-    for root in roots:
-        found = _search_tree(root, name)
-        if found:
-            return found
-    raise ValueError('Cannot locate TYPE_CTL_Button.py; add the controller '
-                     'folder to sys.path.')
+    raise ValueError('Cannot locate this file on disk; run it from its own '
+                     'folder so the module sources can be read.')
 
 
 def ensure_import_path():
@@ -1180,6 +1132,555 @@ def install_user_setup(path=None):
     return path
 
 
+# ---------------------------------------------------------------------------
+# Scene embedded activation
+# ---------------------------------------------------------------------------
+ACTIVATION_PREFIX = 'typeCtlActivate_'
+SOURCE_ATTRIBUTE = 'typeCtlActivateSources'
+TRIGGER_NODE = 'typeCtlButtonActivation'
+EMBEDDED_MODULES = ('TYPE_CTL_Button', 'global_reset_bookmark_buttons')
+
+
+def activate_controls(controls):
+    """Register only these buttons and keep the dispatcher of other controllers.
+
+    A scene can hold several controllers with their own buttons.  Registering
+    one controller must not stop the dispatcher the others already use, so an
+    existing live dispatcher is reused and the new buttons are added to it.
+    """
+    previous = getattr(cmds, '_type_ctl_dispatcher', None)
+    job = getattr(previous, 'job', None)
+    if previous is not None and job is not None and cmds.scriptJob(exists=job):
+        dispatcher = previous
+    else:
+        dispatcher = CtlClickDispatcher()
+        cmds._type_ctl_dispatcher = dispatcher
+    for control in controls:
+        try:
+            dispatcher.register(control)
+        except ValueError:
+            continue
+    dispatcher.start()
+    cmds._type_ctl_dispatcher_job = dispatcher.job
+    return dispatcher
+
+
+def buttons_under(controller):
+    """Every button controller that sits under controller."""
+    controller = resolve_transform(controller, 'controller')
+    found = []
+    for control in button_controls():
+        if control == controller or control.startswith(controller + '|'):
+            found.append(control)
+    return found
+
+
+def gate_controls():
+    """Every controller that switches buttons on and holds buttons below it."""
+    found = []
+    for control in button_controls():
+        gate = gate_control(control)
+        if gate and gate not in found:
+            found.append(gate)
+    return found
+
+
+def root_controls():
+    """Every M_root_CTL of the scene."""
+    found = []
+    for node in cmds.ls('*M_root_CTL*', long=True, type='transform') or []:
+        if leaf(node).lower() == 'm_root_ctl' and node not in found:
+            found.append(node)
+    return found
+
+
+def selected_roots():
+    """The M_root_CTL nodes the user has selected in the outliner or viewport."""
+    found = []
+    for node in cmds.ls(selection=True, long=True, type='transform') or []:
+        if leaf(node).lower() == 'm_root_ctl' and node not in found:
+            found.append(node)
+    return found
+
+
+def target_roots(root=None):
+    """Where the code goes: the given node, else the selection, else every root."""
+    if root:
+        return [root]
+    selected = selected_roots()
+    if selected:
+        return selected
+    return root_controls()
+
+
+def activation_attribute(control):
+    """The attribute name that follows the name of the controller."""
+    return ACTIVATION_PREFIX + re.sub(r'[^A-Za-z0-9_]', '_', leaf(control))
+
+
+def activation_function_name(control):
+    """The name of the function the stored source defines for this controller."""
+    return 'activate_' + re.sub(r'[^A-Za-z0-9_]', '_', leaf(control))
+
+
+EXPECTED_SOURCE_MARKERS = {
+    'TYPE_CTL_Button': 'def install_scene_activation',
+    'global_reset_bookmark_buttons': 'def seamless_apply_pose',
+}
+
+
+def embedded_module_sources():
+    """Return {module name: source} for every module the buttons need.
+
+    The source is read from the file the loaded module came from, so no folder
+    layout is assumed.  A module that is not loaded yet is imported by name.
+    """
+    sources = {}
+    for name in EMBEDDED_MODULES:
+        module = sys.modules.get(name)
+        if module is None:
+            try:
+                module = __import__(name)
+            except ImportError as error:
+                raise ValueError(name + ' is not importable; run this file '
+                                 'from the folder that holds it.') from error
+        path = getattr(module, '__file__', None)
+        if not path or not os.path.isfile(path):
+            raise ValueError('Cannot read the source of ' + name + '.')
+        with open(path, 'r', encoding='utf-8') as handle:
+            sources[name] = handle.read()
+    return sources
+
+
+def verify_module_sources(sources):
+    """Refuse to store a copy of a module that is out of date.
+
+    Maya keeps the first module it loaded under a name, so an old file on the
+    machine can win over the current one.  Storing that copy would hand the
+    scene a version that cannot run, so it is caught here instead.
+    """
+    for name, marker in EXPECTED_SOURCE_MARKERS.items():
+        text = sources.get(name) or ''
+        if marker not in text:
+            module = sys.modules.get(name)
+            raise ValueError(
+                'The loaded copy of {} is out of date ({}). Remove that old '
+                'file or restart Maya, then run this file again.'.format(
+                    name, getattr(module, '__file__', 'unknown file')))
+    return True
+
+ACTIVATION_SOURCE_TEMPLATE = r'''# Stored on the rig root; defines one activation function for one controller.
+CONTROL_UUID = '__CONTROL_UUID__'
+SOURCE_ATTRIBUTE = 'typeCtlActivateSources'
+EMBEDDED_MODULES = ('TYPE_CTL_Button', 'global_reset_bookmark_buttons')
+
+
+def _qt_alias():
+    """Bridge PySide2 to the PySide6 names the embedded modules import."""
+    import sys
+    try:
+        import PySide6  # noqa: F401
+        return
+    except ImportError:
+        pass
+    try:
+        import PySide2
+        import shiboken2
+    except ImportError:
+        return
+    sys.modules.setdefault('PySide6', PySide2)
+    sys.modules.setdefault('shiboken6', shiboken2)
+    for part in ('QtWidgets', 'QtCore', 'QtGui'):
+        try:
+            import importlib
+            sys.modules.setdefault('PySide6.' + part,
+                                   importlib.import_module('PySide2.' + part))
+        except ImportError:
+            continue
+
+
+def _unpack(node):
+    """Write the embedded module sources to a temp folder and return it."""
+    import json
+    import os
+    import tempfile
+    import maya.cmds as cmds
+    plug = node + '.' + SOURCE_ATTRIBUTE
+    table = json.loads(cmds.getAttr(plug) or '{}')
+    if not table:
+        raise ValueError('The scene stores no module sources on ' + node)
+    folder = os.path.join(tempfile.gettempdir(), 'type_ctl_embedded')
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    for name in EMBEDDED_MODULES:
+        if name not in table:
+            raise ValueError('The stored sources have no ' + name + '.py')
+        path = os.path.join(folder, name + '.py')
+        text = table[name]
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                if handle.read() == text:
+                    continue
+        except (OSError, ValueError):
+            pass
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+    return folder
+
+
+def _load(name, folder):
+    """Import the embedded copy, so the scene clicks with its own code."""
+    import importlib.util
+    import os
+    import sys
+    path = os.path.join(folder, name + '.py')
+    module = sys.modules.get(name)
+    if module is not None and getattr(module, '__file__', '') == path:
+        return module
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def __FUNCTION_NAME__():
+    """Rebind the buttons of this controller from the code stored in the scene."""
+    import os
+    import sys
+    import maya.cmds as cmds
+    node = __node__
+    matches = cmds.ls(CONTROL_UUID, long=True, type='transform') or []
+    if not matches:
+        return False
+    control = matches[0]
+    _qt_alias()
+    folder = _unpack(node)
+    for candidate in (folder, os.path.dirname(folder)):
+        if candidate not in sys.path:
+            sys.path.insert(0, candidate)
+    modules = {}
+    for name in EMBEDDED_MODULES:
+        modules[name] = _load(name, folder)
+    buttons = modules['TYPE_CTL_Button']
+    globals_module = modules.get('global_reset_bookmark_buttons')
+    if globals_module is not None:
+        try:
+            globals_module.register_button_handler()
+            globals_module.install_handler_guard()
+        except Exception:
+            pass
+    buttons.activate_controls(buttons.buttons_under(control))
+    return True
+'''
+
+
+TRIGGER_SOURCE = r'''# Runs the activation code stored on the rig root when the scene opens.
+import maya.cmds as cmds
+import maya.utils as utils
+
+PREFIX = 'typeCtlActivate_'
+SOURCE_ATTRIBUTE = 'typeCtlActivateSources'
+
+
+def _stored_plugs():
+    # Maya cannot list an attribute with a trailing wildcard, so the roots
+    # are found by their source attribute and their attributes are listed.
+    found = []
+    for source in cmds.ls('*.' + SOURCE_ATTRIBUTE, long=True, recursive=True) or []:
+        node = source.rsplit('.', 1)[0]
+        for attr in cmds.listAttr(node, userDefined=True) or []:
+            if attr.startswith(PREFIX) and attr != SOURCE_ATTRIBUTE:
+                plug = node + '.' + attr
+                if plug not in found:
+                    found.append(plug)
+    return found
+
+
+def _type_ctl_run_stored_activations():
+    for plug in _stored_plugs():
+        node, attr = plug.rsplit('.', 1)
+        try:
+            code = cmds.getAttr(plug) or ''
+        except Exception:
+            continue
+        if not code.strip():
+            continue
+        space = {'__name__': 'typeCtlSceneActivation', '__file__': plug, '__node__': node}
+        try:
+            exec(compile(code, plug, 'exec'), space)
+            function = space.get('activate_' + attr[len(PREFIX):])
+            if callable(function):
+                function()
+        except Exception as error:
+            print('TYPE CTL activation on {} failed: {}'.format(plug, error))
+
+
+try:
+    utils.executeDeferred(_type_ctl_run_stored_activations)
+except Exception as error:
+    print('TYPE CTL activation trigger failed:', error)
+'''
+
+
+RECOVER_ATTRIBUTE = 'typeCtlRecover'
+
+
+RECOVERY_SOURCE = r'''# Manual recovery stored in the scene; needs no file and no other tool.
+# Paste recovery_command() into the script editor when script nodes are blocked.
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+
+import maya.cmds as cmds
+
+SOURCE_ATTRIBUTE = 'typeCtlActivateSources'
+EMBEDDED_MODULES = ('TYPE_CTL_Button', 'global_reset_bookmark_buttons')
+
+
+def _qt_alias():
+    try:
+        import PySide6  # noqa: F401
+        return
+    except ImportError:
+        pass
+    try:
+        import PySide2
+        import shiboken2
+    except ImportError:
+        return
+    sys.modules.setdefault('PySide6', PySide2)
+    sys.modules.setdefault('shiboken6', shiboken2)
+    for part in ('QtWidgets', 'QtCore', 'QtGui'):
+        try:
+            import importlib
+            sys.modules.setdefault('PySide6.' + part,
+                                   importlib.import_module('PySide2.' + part))
+        except ImportError:
+            continue
+
+
+def _unpack(node):
+    table = json.loads(cmds.getAttr(node + '.' + SOURCE_ATTRIBUTE) or '{}')
+    if not table:
+        raise ValueError('The scene stores no module sources on ' + node)
+    folder = os.path.join(tempfile.gettempdir(), 'type_ctl_embedded')
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    for name in EMBEDDED_MODULES:
+        if name not in table:
+            raise ValueError('The stored sources have no ' + name + '.py')
+        path = os.path.join(folder, name + '.py')
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                if handle.read() == table[name]:
+                    continue
+        except (OSError, ValueError):
+            pass
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(table[name])
+    return folder
+
+
+def _load(name, folder):
+    path = os.path.join(folder, name + '.py')
+    module = sys.modules.get(name)
+    if module is not None and getattr(module, '__file__', '') == path:
+        return module
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def recover():
+    """Rebind every button of the scene from the code stored in the scene."""
+    _qt_alias()
+    done = []
+    for plug in cmds.ls('*.' + SOURCE_ATTRIBUTE, long=True, recursive=True) or []:
+        node = plug.rsplit('.', 1)[0]
+        folder = _unpack(node)
+        for candidate in (folder, os.path.dirname(folder)):
+            if candidate not in sys.path:
+                sys.path.insert(0, candidate)
+        modules = {}
+        for name in EMBEDDED_MODULES:
+            modules[name] = _load(name, folder)
+        buttons = modules['TYPE_CTL_Button']
+        globals_module = modules.get('global_reset_bookmark_buttons')
+        if globals_module is not None:
+            try:
+                globals_module.register_button_handler()
+                globals_module.install_handler_guard()
+            except Exception:
+                pass
+        for control in buttons.gate_controls():
+            buttons.activate_controls(buttons.buttons_under(control))
+            if control not in done:
+                done.append(control)
+    print('TYPE CTL recovery: {} controllers activated'.format(len(done)))
+    return done
+
+
+recover()
+'''
+
+
+def recovery_command():
+    """The lines a receiver pastes when script nodes are blocked."""
+    return ("import maya.cmds as cmds\n"
+            "exec(cmds.getAttr(cmds.ls('*." + RECOVER_ATTRIBUTE +
+            "', long=True)[0]))")
+
+
+def activation_source(control):
+    """Return the source stored for one controller; it defines its function."""
+    identifiers = cmds.ls(control, uuid=True) or []
+    if len(identifiers) != 1:
+        raise ValueError('Cannot identify controller: ' + str(control))
+    return (ACTIVATION_SOURCE_TEMPLATE
+            .replace('__CONTROL_UUID__', identifiers[0])
+            .replace('__FUNCTION_NAME__', activation_function_name(control)))
+
+
+def stored_activation_plugs():
+    """Every stored activation attribute of the scene.
+
+    Maya cannot list an attribute with a trailing wildcard, so the roots are
+    found by their source attribute and their attributes are listed.
+    """
+    found = []
+    for source in cmds.ls('*.' + SOURCE_ATTRIBUTE, long=True, recursive=True) or []:
+        node = source.rsplit('.', 1)[0]
+        for attr in cmds.listAttr(node, userDefined=True) or []:
+            if attr.startswith(ACTIVATION_PREFIX) and attr != SOURCE_ATTRIBUTE:
+                plug = node + '.' + attr
+                if plug not in found:
+                    found.append(plug)
+    return found
+
+
+def run_stored_activation():
+    """Run every stored activation function of the scene right now."""
+    ran = []
+    for plug in stored_activation_plugs():
+        node, attr = plug.rsplit('.', 1)
+        code = cmds.getAttr(plug) or ''
+        if not code.strip():
+            continue
+        space = {'__name__': 'typeCtlSceneActivation', '__file__': plug, '__node__': node}
+        exec(compile(code, plug, 'exec'), space)
+        function = space.get('activate_' + attr[len(ACTIVATION_PREFIX):])
+        if callable(function) and function():
+            ran.append(plug)
+    return ran
+
+
+def install_activation_trigger():
+    """Create or refresh the script node that runs the stored code on open."""
+    if cmds.objExists(TRIGGER_NODE):
+        cmds.delete(TRIGGER_NODE)
+    node = cmds.scriptNode(name=TRIGGER_NODE, scriptType=2, sourceType='python',
+                           beforeScript='', afterScript=TRIGGER_SOURCE)
+    try:
+        cmds.setAttr(node + '.scriptType', 2)
+    except Exception:
+        pass
+    return node
+
+
+def install_scene_activation(root=None, controls=None):
+    """Store one activation attribute per controller on M_root_CTL and run it.
+
+    Every controller that holds buttons gets its own attribute, named after
+    the controller, so each one is activated on its own when the scene opens.
+    """
+    controls = controls or gate_controls()
+    if not controls:
+        raise ValueError('This scene has no controller that holds buttons.')
+    roots = target_roots(root)
+    if not roots:
+        raise ValueError('This scene has no M_root_CTL to store the code on.')
+    sources = embedded_module_sources()
+    verify_module_sources(sources)
+    payload = json.dumps(sources, ensure_ascii=False)
+    stored = []
+    for root_node in roots:
+        for control in controls:
+            attr = activation_attribute(control)
+            if not cmds.attributeQuery(attr, node=root_node, exists=True):
+                cmds.addAttr(root_node, longName=attr, dataType='string')
+            cmds.setAttr(root_node + '.' + attr, activation_source(control),
+                         type='string')
+            stored.append(root_node + '.' + attr)
+        if not cmds.attributeQuery(SOURCE_ATTRIBUTE, node=root_node, exists=True):
+            cmds.addAttr(root_node, longName=SOURCE_ATTRIBUTE, dataType='string')
+        cmds.setAttr(root_node + '.' + SOURCE_ATTRIBUTE, payload, type='string')
+        if not cmds.attributeQuery(RECOVER_ATTRIBUTE, node=root_node, exists=True):
+            cmds.addAttr(root_node, longName=RECOVER_ATTRIBUTE, dataType='string')
+        cmds.setAttr(root_node + '.' + RECOVER_ATTRIBUTE, RECOVERY_SOURCE,
+                     type='string')
+    install_activation_trigger()
+    run_stored_activation()
+    return stored
+
+
+def refresh_scene_activation(root=None):
+    """Give every controller that holds buttons its own stored activation.
+
+    Only what is missing is written, so building a button never rewrites the
+    sources of a scene that already carries them.  The selected M_root_CTL is
+    used when there is one.
+    """
+    roots = target_roots(root)
+    if not roots:
+        return []
+    added = []
+    payload = None
+    for control in gate_controls():
+        attr = activation_attribute(control)
+        for root_node in roots:
+            if cmds.attributeQuery(attr, node=root_node, exists=True):
+                continue
+            if payload is None:
+                sources = embedded_module_sources()
+                verify_module_sources(sources)
+                payload = json.dumps(sources, ensure_ascii=False)
+            if not cmds.attributeQuery(SOURCE_ATTRIBUTE, node=root_node, exists=True):
+                cmds.addAttr(root_node, longName=SOURCE_ATTRIBUTE, dataType='string')
+                cmds.setAttr(root_node + '.' + SOURCE_ATTRIBUTE, payload, type='string')
+            cmds.addAttr(root_node, longName=attr, dataType='string')
+            cmds.setAttr(root_node + '.' + attr, activation_source(control),
+                         type='string')
+            added.append(root_node + '.' + attr)
+            if not cmds.attributeQuery(RECOVER_ATTRIBUTE, node=root_node,
+                                       exists=True):
+                cmds.addAttr(root_node, longName=RECOVER_ATTRIBUTE,
+                             dataType='string')
+                cmds.setAttr(root_node + '.' + RECOVER_ATTRIBUTE, RECOVERY_SOURCE,
+                             type='string')
+    return added
+
+
+def clear_scene_activation():
+    """Remove the stored activation attributes and the script node."""
+    for source in cmds.ls('*.' + SOURCE_ATTRIBUTE, long=True, recursive=True) or []:
+        node = source.rsplit('.', 1)[0]
+        for attr in cmds.listAttr(node, userDefined=True) or []:
+            if (attr.startswith(ACTIVATION_PREFIX) or attr == SOURCE_ATTRIBUTE
+                    or attr == RECOVER_ATTRIBUTE):
+                try:
+                    cmds.deleteAttr(node, attribute=attr)
+                except Exception:
+                    continue
+    if cmds.objExists(TRIGGER_NODE):
+        cmds.delete(TRIGGER_NODE)
+    return True
+
+
 def show():
     """Open the TYPE CTL Button dialog and rebind the buttons of the scene.
 
@@ -1190,6 +1691,10 @@ def show():
         activate()
     except Exception as exc:
         warn_action('', exc, 'binding the buttons of the scene')
+    try:
+        install_scene_activation()
+    except Exception as exc:
+        warn_action('', exc, 'storing the activation code on M_root_CTL')
     dialog = Dialog()
     dialog.show()
     return dialog
