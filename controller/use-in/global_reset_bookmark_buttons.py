@@ -791,6 +791,15 @@ class Dialog(QtWidgets.QDialog):
         select_row.addWidget(self.target_label, 1)
         layout.addLayout(select_row)
 
+        root_row = QtWidgets.QHBoxLayout()
+        self.root_button = QtWidgets.QPushButton('Root Select')
+        self.root_store_button = QtWidgets.QPushButton('Store code')
+        self.root_label = QtWidgets.QLabel('')
+        root_row.addWidget(self.root_button)
+        root_row.addWidget(self.root_store_button)
+        root_row.addWidget(self.root_label, 1)
+        layout.addLayout(root_row)
+
         form = QtWidgets.QFormLayout()
         self.name_edit = QtWidgets.QLineEdit('')
         self.size_spin = QtWidgets.QDoubleSpinBox()
@@ -827,10 +836,47 @@ class Dialog(QtWidgets.QDialog):
         layout.addWidget(switch_box)
 
         self.select_button.clicked.connect(self._select)
+        self.root_button.clicked.connect(self._select_root)
+        self.root_store_button.clicked.connect(self._store_code)
         self.create_button.clicked.connect(self._create)
+        self._sync_root()
         self.on_button.clicked.connect(lambda checked=False: self._set_work(True))
         self.off_button.clicked.connect(lambda checked=False: self._set_work(False))
         self.connect_button.clicked.connect(self._connect_visibility)
+
+    def _sync_root(self):
+        """Show which M_root_CTL receives the stored activation code."""
+        module = type_ctl_module()
+        selected = module.selected_roots()
+        roots = selected or module.root_controls()
+        if not roots:
+            self.root_label.setText('(no M_root_CTL)')
+        elif selected:
+            self.root_label.setText('selected: ' + ', '.join(
+                module.leaf(node) for node in selected))
+        else:
+            self.root_label.setText('all roots: ' + ', '.join(
+                module.leaf(node) for node in roots))
+
+    def _select_root(self):
+        """Select every M_root_CTL, so the code goes where the user points."""
+        module = type_ctl_module()
+        roots = module.root_controls()
+        if not roots:
+            QtWidgets.QMessageBox.warning(self, 'Global Reset / Bookmark',
+                                          'This scene has no M_root_CTL.')
+            return
+        cmds.select(roots, replace=True)
+        self._sync_root()
+
+    def _store_code(self):
+        """Store the activation code on the selected M_root_CTL."""
+        try:
+            stored = type_ctl_module().install_scene_activation()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, 'Global Reset / Bookmark', str(exc))
+            return
+        self.root_label.setText('stored {} attribute(s)'.format(len(stored)))
 
     def _refresh_controller(self):
         """Re-resolve the chosen controller; it may have been renamed or undone."""

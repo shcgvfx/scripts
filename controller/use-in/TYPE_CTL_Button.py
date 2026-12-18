@@ -776,6 +776,15 @@ class Dialog(QtWidgets.QDialog):
         select_row.addWidget(self.target_label, 1)
         layout.addLayout(select_row)
 
+        root_row = QtWidgets.QHBoxLayout()
+        self.root_button = QtWidgets.QPushButton('Root Select')
+        self.root_store_button = QtWidgets.QPushButton('Store code')
+        self.root_label = QtWidgets.QLabel('')
+        root_row.addWidget(self.root_button)
+        root_row.addWidget(self.root_store_button)
+        root_row.addWidget(self.root_label, 1)
+        layout.addLayout(root_row)
+
         attr_row = QtWidgets.QHBoxLayout()
         self.attribute_combo = QtWidgets.QComboBox()
         self.load_button = QtWidgets.QPushButton('Attribute Load')
@@ -840,6 +849,8 @@ class Dialog(QtWidgets.QDialog):
         layout.addWidget(switch_box)
 
         self.select_button.clicked.connect(self._select_target)
+        self.root_button.clicked.connect(self._select_root)
+        self.root_store_button.clicked.connect(self._store_code)
         self.load_button.clicked.connect(self._load_attribute)
         self.create_button.clicked.connect(self._create)
         self.on_button.clicked.connect(lambda checked=False: self._set_work(True))
@@ -849,6 +860,39 @@ class Dialog(QtWidgets.QDialog):
             button.toggled.connect(self._sync_mode)
         self._sync_mode()
         self._sync_switch()
+        self._sync_root()
+
+    def _sync_root(self):
+        """Show which M_root_CTL receives the stored activation code."""
+        selected = selected_roots()
+        roots = selected or root_controls()
+        if not roots:
+            self.root_label.setText('(no M_root_CTL)')
+        elif selected:
+            self.root_label.setText('selected: ' +
+                                    ', '.join(leaf(node) for node in selected))
+        else:
+            self.root_label.setText('all roots: ' +
+                                    ', '.join(leaf(node) for node in roots))
+
+    def _select_root(self):
+        """Select every M_root_CTL, so the code goes where the user points."""
+        roots = root_controls()
+        if not roots:
+            QtWidgets.QMessageBox.warning(self, 'TYPE CTL Button',
+                                          'This scene has no M_root_CTL.')
+            return
+        cmds.select(roots, replace=True)
+        self._sync_root()
+
+    def _store_code(self):
+        """Store the activation code on the selected M_root_CTL."""
+        try:
+            stored = install_scene_activation()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, 'TYPE CTL Button', str(exc))
+            return
+        self.root_label.setText('stored {} attribute(s)'.format(len(stored)))
 
     def _sync_mode(self):
         pair = self.mode_pair.isChecked()
