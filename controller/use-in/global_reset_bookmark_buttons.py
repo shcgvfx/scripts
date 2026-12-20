@@ -523,6 +523,58 @@ def _report_state(dead, healed=None, dropped=0):
         pass
 
 
+class BookmarkEditor(QtWidgets.QDialog):
+    """List, load and delete named bookmarks."""
+    def __init__(self, plug, parent=None):
+        super().__init__(parent)
+        self.plug = plug
+        self.setWindowTitle('Bookmark Editor')
+        self.resize(360, 350)
+        layout = QtWidgets.QVBoxLayout(self)
+        self.items = QtWidgets.QListWidget()
+        layout.addWidget(self.items)
+        self.scope = QtWidgets.QComboBox()
+        self.scope.addItems(['Saved controls', 'Selected controls only'])
+        layout.addWidget(self.scope)
+        buttons = QtWidgets.QHBoxLayout()
+        load = QtWidgets.QPushButton('Load')
+        delete = QtWidgets.QPushButton('Delete')
+        close = QtWidgets.QPushButton('Close')
+        for button in (load, delete, close):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        load.clicked.connect(self.accept)
+        self.items.itemDoubleClicked.connect(lambda item: self.accept())
+        delete.clicked.connect(self.delete_selected)
+        close.clicked.connect(self.reject)
+        self.refresh()
+
+    def refresh(self):
+        self.items.clear()
+        data = json.loads(cmds.getAttr(self.plug) or '{}')
+        self.items.addItems(sorted(name for name in data if name != 'original'))
+        if self.items.count():
+            self.items.setCurrentRow(0)
+
+    def delete_selected(self):
+        item = self.items.currentItem()
+        if not item:
+            return
+        name = item.text()
+        answer = QtWidgets.QMessageBox.question(
+            self, 'Delete bookmark', 'Delete {!r}?'.format(name),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No)
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+        data = json.loads(cmds.getAttr(self.plug) or '{}')
+        if name in data and name != 'original':
+            del data[name]
+            cmds.setAttr(self.plug, json.dumps(data, ensure_ascii=False,
+                                              allow_nan=False, sort_keys=True), type='string')
+        self.refresh()
+
+
 def _run_global_action(module, root, action, selected_before_click):
     """Run a global action with the controls that exist in the scene now.
 
@@ -574,8 +626,164 @@ def _run_global_action(module, root, action, selected_before_click):
     choice, accepted = QtWidgets.QInputDialog.getItem(
         None, 'Pose bookmark', 'Action',
         ['Save all controls', 'Save selected controls', 'Load bookmark',
-         'Save current pose as original'], 0, False)
+         'Save current pose as original', 'Import pose JSON',
+         'Export pose JSON', 'Import animation JSON',
+         'Export animation JSON'], 0, False)
     if not accepted:
+        return
+    if choice == 'Export animation JSON':
+        start, ok = QtWidgets.QInputDialog.getDouble(
+            None, 'Export animation', 'Start frame', cmds.playbackOptions(q=True, min=True), decimals=3)
+        if not ok:
+            return
+        end, ok = QtWidgets.QInputDialog.getDouble(
+            None, 'Export animation', 'End frame', cmds.playbackOptions(q=True, max=True), decimals=3)
+        if not ok:
+            return
+        if end < start:
+            raise ValueError('End frame must not precede start frame.')
+        records = []
+        for node in nodes:
+            channels = {}
+            for attr in cmds.listAttr(node, keyable=True, scalar=True) or []:
+                channel = node + '.' + attr
+                times = cmds.keyframe(channel, q=True, time=(start, end), timeChange=True) or []
+                values = cmds.keyframe(channel, q=True, time=(start, end), valueChange=True) or []
+                if times:
+                    channels[attr] = [[t, v] for t, v in zip(times, values)]
+            if channels:
+                records.append({'uuid': _uuid(node), 'path': node, 'channels': channels})
+        if not records:
+            raise ValueError('No controller keys found in that range.')
+        filename, _ = QtWidgets.QFileDialog.getSaveFileName(
+            None, 'Export animation JSON', 'animation.json', 'JSON files (*.json)')
+        if filename:
+            with open(filename, 'w', encoding='utf-8') as handle:
+                json.dump({'format': 'controller-animation-1', 'start': start,
+                           'end': end, 'controls': records}, handle,
+                          ensure_ascii=False, allow_nan=False, indent=2)
+        return
+    if choice == 'Import animation JSON':
+        filename, _ = QtWidgets.QFileDialog.getOpenFileName(
+            None, 'Import animation JSON', '', 'JSON files (*.json)')
+        if not filename:
+            return
+        with open(filename, 'r', encoding='utf-8') as handle:
+            document = json.load(handle)
+        if (not isinstance(document, dict) or document.get('format') != 'controller-animation-1'
+                or not isinstance(document.get('controls'), list)):
+            raise ValueError('Invalid animation JSON.')
+        allowed = set(current)
+        writes, seen = [], set()
+        for entry in document['controls']:
+            if not isinstance(entry, dict) or not isinstance(entry.get('uuid'), str) or not isinstance(entry.get('channels'), dict):
+                raise ValueError('Invalid animation control.')
+            matches = cmds.ls(entry['uuid'], long=True, type='transform') or []
+            node = matches[0] if len(matches) == 1 else _find_replacement(entry.get('path'))
+            if not node or _uuid(node) not in allowed:
+                raise ValueError('Animation contains a missing or non-rig control.')
+            for attr, keys in entry['channels'].items():
+                if not isinstance(attr, str) or not attr or not isinstance(keys, list):
+                    raise ValueError('Invalid animation channel.')
+                plug_name = node + '.' + attr
+                if not cmds.objExists(plug_name) or attr not in (cmds.listAttr(node, keyable=True, scalar=True) or []):
+                    raise ValueError('Animation channel is missing or not keyable: ' + plug_name)
+                for pair in keys:
+                    if (not isinstance(pair, list) or len(pair) != 2 or
+                            any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in pair)):
+                        raise ValueError('Invalid animation key.')
+                    identity = (plug_name, pair[0])
+                    if identity in seen:
+                        raise ValueError('Duplicate animation key.')
+                    seen.add(identity)
+                    writes.append((plug_name, pair[0], pair[1]))
+        if not writes:
+            raise ValueError('Animation contains no keys.')
+        answer = QtWidgets.QMessageBox.question(
+            None, 'Import animation JSON',
+            'Import {} keys at their saved frames? Existing keys at those frames may be replaced.'.format(len(writes)),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+        if not cmds.undoInfo(query=True, state=True):
+            raise ValueError('Enable Maya undo before importing animation.')
+        cmds.undoInfo(openChunk=True, chunkName='Import controller animation')
+        changed = False
+        try:
+            for channel, frame, value in writes:
+                cmds.setKeyframe(channel, time=frame, value=value)
+                changed = True
+        except Exception:
+            cmds.undoInfo(closeChunk=True)
+            if changed:
+                cmds.undo()
+            raise
+        else:
+            cmds.undoInfo(closeChunk=True)
+        return
+    if choice == 'Import pose JSON':
+        filename, _ = QtWidgets.QFileDialog.getOpenFileName(
+            None, 'Import pose JSON', '', 'JSON files (*.json)')
+        if not filename:
+            return
+        with open(filename, 'r', encoding='utf-8') as handle:
+            document = json.load(handle)
+        if (not isinstance(document, dict) or document.get('format') != 'pose-bookmark-1'
+                or not isinstance(document.get('name'), str)
+                or not document['name'].strip() or document['name'].strip() == 'original'
+                or not isinstance(document.get('pose'), list)):
+            raise ValueError('Invalid pose bookmark JSON.')
+        name = document['name'].strip()
+        # Capture can include controls with no settable scalar channels.
+        # Such records have nothing to restore and must not block a round trip.
+        records = []
+        for entry in document['pose']:
+            if not isinstance(entry, dict) or not isinstance(entry.get('values'), dict):
+                raise ValueError('Invalid pose control or channel record.')
+            if not entry['values']:
+                continue
+            entry = dict(entry)
+            entry['values'] = {attr: int(value) if isinstance(value, bool) else value
+                               for attr, value in entry['values'].items()}
+            records.append(entry)
+        pose, missing, dropped = _live_pose(records, paths)
+        # Imported records may only target controls belonging to this rig.
+        allowed = set(current)
+        outside = [entry.get('path', entry['uuid']) for entry in pose
+                   if entry['uuid'] not in allowed]
+        if missing or dropped or outside or len(pose) != len(records) or not pose:
+            raise ValueError('Cannot import pose. Missing or invalid controls: {}; '
+                             'invalid or unavailable channels: {}; '
+                             'controls outside this rig: {}. '
+                             'The file may also contain duplicate controls or no values.'
+                             .format(', '.join(missing[:5]) or 'none', dropped,
+                                     ', '.join(outside[:5]) or 'none'))
+        if name in json.loads(library):
+            answer = QtWidgets.QMessageBox.question(
+                None, 'Import pose JSON', 'Replace bookmark {!r}?'.format(name),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No)
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
+        cmds.setAttr(plug, module.seamless_pose_library_update(library, name, pose),
+                     type='string')
+        return
+    if choice == 'Export pose JSON':
+        names = sorted(entry for entry in json.loads(library) if entry != 'original')
+        if not names:
+            raise ValueError('No pose bookmarks have been saved.')
+        name, accepted = QtWidgets.QInputDialog.getItem(
+            None, 'Export pose JSON', 'Pose name', names, 0, False)
+        if not accepted:
+            return
+        filename, _ = QtWidgets.QFileDialog.getSaveFileName(
+            None, 'Export pose JSON', name + '.json', 'JSON files (*.json)')
+        if not filename:
+            return
+        document = {'format': 'pose-bookmark-1', 'name': name,
+                    'pose': module.seamless_pose_library_get(library, name)}
+        with open(filename, 'w', encoding='utf-8') as handle:
+            json.dump(document, handle, ensure_ascii=False, allow_nan=False, indent=2)
         return
     if choice == 'Save current pose as original':
         name = 'original'
@@ -590,20 +798,13 @@ def _run_global_action(module, root, action, selected_before_click):
         if name == 'original':
             raise ValueError('Use the original pose command for that name.')
     else:
-        names = sorted(entry for entry in json.loads(library)
-                       if entry != 'original')
-        if not names:
-            raise ValueError('No pose bookmarks have been saved.')
-        name, accepted = QtWidgets.QInputDialog.getItem(
-            None, 'Load bookmark', 'Pose name', names, 0, False)
-        if not accepted:
+        editor = BookmarkEditor(plug)
+        if editor.exec() != QtWidgets.QDialog.Accepted or not editor.items.currentItem():
             return
+        name = editor.items.currentItem().text()
+        library = cmds.getAttr(plug) or '{}'
         pose = healed_pose(name)
-        scope, accepted = QtWidgets.QInputDialog.getItem(
-            None, 'Load bookmark', 'Apply to',
-            ['Saved controls', 'Selected controls only'], 0, False)
-        if not accepted:
-            return
+        scope = editor.scope.currentText()
         if scope == 'Selected controls only':
             selected = {_uuid(node) for node in (selected_before_click or [])}
             pose = module.seamless_filter_pose(
