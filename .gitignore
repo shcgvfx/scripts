@@ -7,4 +7,10 @@ Python_5.py
 __pycache__/
 *.py[cod]
 /mcp_connect/backups/
-/validation/results/
+# Only MCP diagnostics and their shared transport helpers belong in Git.
+/validation/*
+!/validation/mca_mcp_doctor.py
+!/validation/mca_mcp_doctor_README.md
+!/validation/test_mca_mcp_doctor.py
+!/validation/maya_api_exec.py
+!/validation/run_script_in_maya.py
